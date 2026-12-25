@@ -157,8 +157,14 @@ function renderManageNode(node, container, depth, root, lastFlags) {
     del.title = 'この問題集を削除';
     del.addEventListener('click', function () { deleteSet(s); });
 
+    const dl = makeEl('button', 'w-7 h-7 shrink-0 mr-1 flex items-center justify-center border border-slate-300 text-slate-500 hover:border-black hover:text-black focus:outline-none disabled:opacity-30');
+    dl.title = 'この問題集を、ファイルに書き出す';
+    dl.innerHTML = '<svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg>';
+    dl.addEventListener('click', function () { downloadSet(s, dl); });
+
     row.appendChild(name);
     row.appendChild(count);
+    row.appendChild(dl);
     row.appendChild(edit);
     row.appendChild(mv);
     row.appendChild(del);
@@ -209,6 +215,68 @@ async function renameSet(set, input) {
   } catch (err) {
     input.value = set.title || set.path.split('/').pop();
     if (!err.unauthorized) setMessage(manageMessage, '名前を変更できませんでした: ' + err.message, 'error');
+  }
+}
+
+// --- 問題集のダウンロード（管理ページの、問題集の行の矢印） ---
+// 取り込みと同じ、見出し付きの JSON にする（そのまま「ファイルから読み込む」で戻せる）。成績は入らない。
+// iPad では共有の画面（「ファイルに保存」）を使う。ホーム画面に置いたアプリでは、
+// ふつうのダウンロードだと、画面が切り替わって戻りにくいことがあるため。
+function downloadFileName(title) {
+  return (String(title).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() || '問題集') + '.json';
+}
+
+function saveByLink(file) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+}
+
+async function handOverFile(file) {
+  const touch = navigator.maxTouchPoints > 1;
+  if (!touch || !navigator.canShare || !navigator.canShare({ files: [file] })) {
+    saveByLink(file);
+    setMessage(manageMessage, file.name + ' を書き出しました。', 'ok');
+    return;
+  }
+  try {
+    await navigator.share({ files: [file] });
+    setMessage(manageMessage, '');
+  } catch (err) {
+    setMessage(manageMessage, '');
+    if (err.name === 'AbortError') return;   // 共有の画面を閉じただけ
+    // 読み込みに時間がかかると「押した直後」と見なされず、共有の画面を開けない。もう一度押してもらう
+    const again = makeEl('button', 'px-3 py-2 border border-black text-xs font-bold bg-white focus:outline-none', file.name + ' を保存');
+    again.addEventListener('click', function () {
+      navigator.share({ files: [file] }).then(function () {
+        setMessage(manageMessage, '');
+      }).catch(function (e) {
+        if (e.name !== 'AbortError') { setMessage(manageMessage, ''); saveByLink(file); }
+      });
+    });
+    manageMessage.appendChild(again);
+    again.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+async function downloadSet(set, button) {
+  button.disabled = true;
+  setMessage(manageMessage, '読み込み中…');
+  try {
+    // 名前の変更などが送信中なら、その後に読む
+    const data = await enqueueManage(function () { return api('/api/questions?path=' + encodeURIComponent(set.path)); });
+    const title = set.title || set.path.split('/').pop();
+    const file = new File([questionsToJSONText(data.questions || [])], downloadFileName(title), { type: 'application/json' });
+    await handOverFile(file);
+  } catch (err) {
+    if (!err.unauthorized) setMessage(manageMessage, '書き出せませんでした: ' + err.message, 'error');
+  } finally {
+    button.disabled = false;
   }
 }
 

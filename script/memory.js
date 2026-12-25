@@ -11,30 +11,15 @@ const FIRST_INTERVAL_DAYS = 1.0;   // 初めて正解したときの寿命
 const MIN_LIFESPAN_DAYS = 1 / 1440;
 
 // --- 記憶の式（アプリの出題・表示・更新と、解答履歴からの自動調整（tune.js）が、同じものを使う） ---
-// 思い出せる確率: R = (1 + q·t/L)^(-1/q)  （t: 経過日数、L: 記憶の寿命、q: 曲線の裾の長さ shape）
-//   q が 0 に近づくと R = exp(-t/L) になる。つまり q = 0 は、これまでの式そのもの。
-//   q = 1 なら R = 1/(1 + t/L)、q = 2 なら R = 1/√(1 + 2t/L) のように、裾が長くなる（人の忘れ方は、指数より裾が長いことが多い）
-function srsRetrievability(elapsedDays, lifespan, shape) {
-  const x = elapsedDays / lifespan;
-  if (!(shape > 1e-6)) return Math.exp(-x);
-  return Math.pow(1 + shape * x, -1 / shape);
+// 思い出せる確率: R = exp(-t / L)  （t: 経過日数、L: 記憶の寿命）
+// 出題・寿命の更新・自動調整（tune.js）は、同じこの式を使う
+function srsRetrievability(elapsedDays, lifespan) {
+  return Math.exp(-elapsedDays / lifespan);
 }
 
 // その対数（出題の並べ替えに使う。確率が 0 に潰れても、区別できるように）
-function srsLogRetrievability(elapsedDays, lifespan, shape) {
-  const x = elapsedDays / lifespan;
-  if (!(shape > 1e-6)) return -x;
-  return -Math.log(1 + shape * x) / shape;
-}
-
-// 正解したときに、寿命を何倍にするか。r は、そのときの思い出せる確率。
-//   spacing = 0 なら、いつも ease 倍（これまでと同じ）。
-//   spacing > 0 なら、忘れかけて（r が低いとき）正解したほど大きく伸び、覚えているうちの正解は、あまり伸びない（間隔の効果）。
-//   r = 0.6 のとき ease 倍になるようにそろえてある。
-function srsSpacingFactor(r, ease, spacing) {
-  if (!(spacing > 1e-9)) return ease;
-  const f = 1 + (ease - 1) * Math.pow(Math.max(1 - r, 1e-6) / 0.4, spacing);
-  return Math.min(10, Math.max(1, f));
+function srsLogRetrievability(elapsedDays, lifespan) {
+  return -elapsedDays / lifespan;
 }
 
 // 歯車の中の設定。一度決めたら普段は変えないものを置く。
@@ -46,10 +31,10 @@ let memorySettings = {
   // 次の3つは、解答履歴からの自動調整（歯車の中の「記憶モデルの自動調整」）で決める。既定のままなら、これまでと同じ式になる
   retryPenalty: 1.0,  // 解き直しで、また間違えるたびに、寿命に掛ける倍率（1 は、解き直しで間違えても、何も変えない）。覚えにくい問題ほど、寿命が短くなる
   firstInterval: 1.0, // 初めて正解したときの寿命（日）
-  shape: 0,           // 忘却曲線の裾の長さ。0 は R = exp(-t/寿命)（これまでと同じ）。大きいほど、時間が経っても確率がゆっくりしか下がらない
-  spacing: 0,         // 間隔の効果。0 は、正解したとき、いつも ease 倍。大きいほど、忘れかけてから正解したときに大きく伸び、すぐ後の正解では、あまり伸びない
   windowSize: 0       // 1周の上限。0 で上限なし（正解した分だけ、まだ出していない問題を補充する）
 };
+
+const MEMORY_DEFAULTS = Object.assign({}, memorySettings);
 
 try {
   const saved = JSON.parse(localStorage.getItem(STORAGE_KEY_MEMORY) || 'null');
@@ -66,6 +51,101 @@ function saveMemorySettings() {
 }
 
 
+// --- 記憶モデルの数値を、全端末で同じにする ---
+// 式の数値（歯車の3つのつまみと、自動調整で決める数値）は、サーバーに1つ持つ。後に変えたほうが勝つ。
+// 通信できないときは、変えた内容を端末に控えて、あとで送る。
+const MODEL_KEYS = ['ease', 'lapseKeep', 'retryBoost', 'retryPenalty', 'firstInterval'];
+const STORAGE_KEY_MODEL_PENDING = 'flashmemo_model_pending';
+let modelSendTimer = null;
+let modelSending = null;
+let modelLoading = null;   // 起動直後の読み込み。出題を始めるときは、これを待つ
+
+function modelValues(from) {
+  const out = {};
+  MODEL_KEYS.forEach(function (k) { out[k] = (from || memorySettings)[k]; });
+  return out;
+}
+
+function applyModelValues(values) {
+  MODEL_KEYS.forEach(function (k) {
+    if (typeof values[k] === 'number' && isFinite(values[k])) memorySettings[k] = values[k];
+  });
+  saveMemorySettings();
+  applyMemorySettingsToUI();
+}
+
+function readPendingModel() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY_MODEL_PENDING) || 'null'); } catch (err) { return null; }
+}
+
+function writePendingModel(p) {
+  try {
+    if (p) localStorage.setItem(STORAGE_KEY_MODEL_PENDING, JSON.stringify(p));
+    else localStorage.removeItem(STORAGE_KEY_MODEL_PENDING);
+  } catch (err) {}
+}
+
+// この端末で数値を変えたときに呼ぶ。before: 変える前の数値（modelValues()）。最初の登録のときは null
+function noteModelChange(before) {
+  const pending = readPendingModel();
+  const now = new Date();
+  writePendingModel({
+    before: pending ? pending.before : before,   // まだ送れていない変更があれば、その前の数値からの変更として扱う
+    values: modelValues(),
+    changedAt: now.toISOString(),
+    date: localDateKey(now)
+  });
+  clearTimeout(modelSendTimer);
+  modelSendTimer = setTimeout(function () { flushModel(); }, 3000);   // つまみを動かしている間は、送らない
+}
+
+// 控えてある変更を送る。失敗しても控えは残り、次の機会に送る
+function flushModel() {
+  if (modelSending) return modelSending;
+  const sent = readPendingModel();
+  if (!sent || !getPassphrase()) return Promise.resolve();
+  clearTimeout(modelSendTimer);
+  modelSending = api('/api/questions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ kind: 'model' }, sent))
+  }).then(function (r) {
+    modelSending = null;
+    const latest = readPendingModel();
+    if (latest && latest.changedAt !== sent.changedAt) return flushModel();   // 送っている間に、また変えた
+    writePendingModel(null);
+    if (r && r.values) applyModelValues(r.values);   // ほかの端末の、より新しい数値があれば、それにそろえる
+  }).catch(function () {
+    modelSending = null;
+  });
+  return modelSending;
+}
+
+// サーバーの数値にそろえる（起動直後と、アプリに戻ったとき）
+async function syncModelSettings() {
+  if (!getPassphrase()) return;
+  try {
+    await flushModel();
+    if (readPendingModel()) return;   // 送れていない変更があるときは、この端末の数値を保つ
+    const r = await api('/api/questions?kind=model');
+    if (readPendingModel()) return;
+    if (r && r.values) {
+      applyModelValues(r.values);
+    } else if (MODEL_KEYS.some(function (k) { return memorySettings[k] !== MEMORY_DEFAULTS[k]; })) {
+      noteModelChange(null);   // まだ登録が無く、この端末の数値を変えてあるときは、これを登録する
+      await flushModel();
+    }
+  } catch (err) {
+    // 読めなければ、この端末に控えた数値のまま使う
+  }
+}
+
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') flushModel();
+  else syncModelSettings();
+});
+
+
 // --- 3. 忘却曲線による記憶予測 ---
 // いま思い出せる確率を R = exp(-経過日数 / 記憶の寿命) で見積もる。
 // 時間が経つほど必ず下がるので、どれだけ習熟した問題でも寿命を過ぎれば戻ってくる。
@@ -79,7 +159,7 @@ function forgettingExponent(q, atMs) {
   const lifespan = (q.lifespan > 0) ? q.lifespan : memorySettings.firstInterval;
   const elapsedMs = Math.max(0, (atMs === undefined ? Date.now() : atMs) - Date.parse(q.last_answered_at));
   const elapsedDays = elapsedMs / (1000 * 60 * 60 * 24);
-  return srsLogRetrievability(elapsedDays, lifespan, memorySettings.shape);
+  return srsLogRetrievability(elapsedDays, lifespan);
 }
 
 function calculateProbability(q, atMs) {
@@ -158,9 +238,6 @@ function updateSrsMetrics(question, isCorrect) {
   }
   answeredThisSession[question.id] = true;
 
-  // 更新の前に、いま思い出せると予測していた確率（間隔の効果に使う）。初めて解く問題には無い
-  const rBefore = (question.last_answered_at && question.lifespan > 0) ? calculateProbability(question) : null;
-
   // 全履歴ログ（あとで忘却曲線のパラメータを学習するときに使う）。
   // 集計を更新する前の値を記録する＝そのとき何を予測していたかを残す。
   const now = new Date().toISOString();
@@ -182,7 +259,7 @@ function updateSrsMetrics(question, isCorrect) {
     const previous = question.lifespan;
     // 正解したら、少なくとも初回間隔ぶんは空ける
     question.lifespan = (previous > 0 && question.last_answered_at)
-      ? Math.max(previous * srsSpacingFactor(rBefore, memorySettings.ease, memorySettings.spacing), memorySettings.firstInterval)
+      ? Math.max(previous * memorySettings.ease, memorySettings.firstInterval)
       : memorySettings.firstInterval;
   } else {
     question.incorrect_count = (question.incorrect_count || 0) + 1;
@@ -210,18 +287,24 @@ function setupSlider(inputId, valId, callback) {
 }
 
 setupSlider('ease-input', 'ease-val', val => {
+  const before = modelValues();
   memorySettings.ease = parseFloat(val);
   saveMemorySettings();
+  noteModelChange(before);
   return val + ' 倍';
 });
 setupSlider('lapse-input', 'lapse-val', val => {
+  const before = modelValues();
   memorySettings.lapseKeep = parseInt(val, 10) / 100;
   saveMemorySettings();
+  noteModelChange(before);
   return val + ' %';
 });
 setupSlider('retry-boost-input', 'retry-boost-val', val => {
+  const before = modelValues();
   memorySettings.retryBoost = parseFloat(val);
   saveMemorySettings();
+  noteModelChange(before);
   return val + ' 倍';
 });
 // 1周の上限はつまみではなく数値入力なので、個別に受け取る

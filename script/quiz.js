@@ -55,6 +55,7 @@ function switchPhase(newPhase) {
     saveStudyTime();
     saveInk();
     scheduleSnapshot();   // 解き終えて戻ったときの状態を、その日の記録にする
+    updateSetPredictions();   // 解いた結果を、一覧の正答率（予測）に出す
   } else if (newPhase === 'upload') {
     phaseUpload.classList.remove('hidden');
     leftControlsContainer.classList.add('hidden');
@@ -259,6 +260,7 @@ function startLearning(problemData) {
   userAnswers = {};
   userHasDrawn = {};
   wrongQuestions = [];
+  finalizePastSnapshots(true).catch(function () {});   // 画面を開いたまま日をまたいだとき、解く前の成績で、前の日を確定させる
   answeredThisSession = {};
   retryFails = {};
   lastHistoryEntry = {};

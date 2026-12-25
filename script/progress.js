@@ -12,6 +12,7 @@ let progressStats = {};      // { 問題ID: { correct, incorrect, lifespan, last
 let progressDirty = false;   // まだ書き戻していない変更があるか
 let progressSaving = false;
 let progressTimer = null;
+let progressReady = false;   // 成績の読み込みが済んだか（済む前の成績は空なので、記憶の推移を記録しない）
 
 function readLocalProgress() {
   try {
@@ -53,6 +54,7 @@ async function loadProgress() {
     // 通信できないときは端末の控えだけで続行する
     progressStats = local;
   }
+  progressReady = true;
   writeLocalProgress();
   if (progressDirty) saveProgress();
 }

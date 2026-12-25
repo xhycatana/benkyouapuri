@@ -177,6 +177,7 @@ async function loadLibrary(silent) {
     // 一覧・成績・ショートカットは、互いに待たずに、同時に取りにいく
     progressLoading = loadProgress();
     const shortcutsLoading = loadShortcuts();
+    modelLoading = syncModelSettings();
     const data = await api('/api/questions');
     libraryIndex = (data && Array.isArray(data.sets)) ? data : { sets: [] };
     writeLibraryCache();
@@ -187,7 +188,9 @@ async function loadLibrary(silent) {
       if (!set.allowSwap) selection[p].swap = false;
     });
     renderLibrary();
-    await progressLoading;   // 過去の日の値の確定には、成績が要る
+    await progressLoading;   // 過去の日の値の確定と、正答率の予測には、成績が要る
+    updateSetPredictions();  // 控えのある分は、すぐ出す
+    refreshSetPredictions();
     startupSnapshots();   // 開かなかった日も含めて、過去の日の値を確定させる
     await shortcutsLoading;
   } catch (err) {
@@ -377,8 +380,14 @@ function renderNode(node, container, depth, lastFlags) {
     count.className = 'ml-2 text-xs text-slate-400';
     count.textContent = (s.count || 0) + '問';
 
+    // 正答率の予測（中身は updateSetPredictions が入れる。まだ解いていない問題集は、何も出さない）
+    const prediction = document.createElement('span');
+    prediction.className = 'set-prediction ml-3 flex items-center shrink-0';
+    prediction.dataset.path = s.path;
+
     row.appendChild(label);
     row.appendChild(count);
+    row.appendChild(prediction);
     addTreeGuides(row, depth + 1, lastFlags, isLast);
     container.appendChild(row);
   }
@@ -403,10 +412,55 @@ function renderLibrary() {
     renderNode(root, libraryTree, 0);
   }
   libraryTree.scrollTop = scrollTop;
+  updateSetPredictions();
   // 矢印の意味の凡例。逆向きを許可した問題集があるときだけ出す
   libraryLegend.classList.toggle('hidden', !sets.some(function (s) { return s.allowSwap; }));
   updateSelectionUI();
   if (currentPhase === 'manage') renderManage();
+}
+
+// --- 問題集ごとの正答率（予測） ---
+// その問題集の問題の「いま思い出せる確率」の平均。記憶の推移の値と同じ数え方で、まだ解いていない問題は 0、
+// 逆向きを許可した問題集は、逆向きの問題も別の1問として数える。1問も解いていない問題集は null（何も出さない）。
+function setPrediction(set, ids) {
+  let sum = 0, total = 0, started = false;
+  ids.forEach(function (id) {
+    (set.allowSwap ? [id, id + ':swap'] : [id]).forEach(function (key) {
+      total++;
+      const st = progressStats[key];
+      if (!st) return;
+      started = true;
+      sum += calculateProbability({ last_answered_at: st.last_answered_at, lifespan: st.lifespan });
+    });
+  });
+  return started ? { solvable: sum, total: total } : null;
+}
+
+// 一覧の正答率の欄を、書き直す（一覧そのものは作り直さない）
+function updateSetPredictions() {
+  const cache = readIdCache();
+  libraryTree.querySelectorAll('.set-prediction').forEach(function (box) {
+    box.textContent = '';
+    box.removeAttribute('title');
+    const set = libraryIndex.sets.find(function (s) { return s.path === box.dataset.path; });
+    const c = set && cache[set.path];
+    const a = c && Array.isArray(c.ids) ? setPrediction(set, c.ids) : null;
+    if (!a) return;
+    const percent = Math.round(a.solvable / a.total * 100);
+    const bar = makeEl('span', 'block w-12 h-1.5 bg-slate-200');
+    const fill = makeEl('span', 'block h-full bg-black');
+    fill.style.width = percent + '%';
+    bar.appendChild(fill);
+    box.appendChild(bar);
+    box.appendChild(makeEl('span', 'ml-1 text-xs text-slate-500', percent + '%'));
+    box.title = '正答率の予測（解ける問題数 ' + fmtKnowledge(a.solvable) + ' ／ ' + a.total + '問）';
+  });
+}
+
+// 問題IDの控えが無い（古い）問題集を読んで、出し直す
+function refreshSetPredictions() {
+  if (!getPassphrase() || libraryIndex.sets.length === 0) return;
+  ensureQuestionIds().then(updateSetPredictions).catch(function () {});   // 出せなくても、解くことには影響させない
 }
 
 function updateSelectionUI() {
@@ -452,6 +506,7 @@ async function startFromSelection() {
   btnStartSelected.textContent = '読み込み中…';
   try {
     if (progressLoading) await progressLoading;   // 成績がまだ届いていなければ待つ（出題の優先順位に使うため）
+    if (modelLoading) await modelLoading;         // 記憶モデルの数値も（寿命の更新に使う）
     // 問題集は、順番に待たずに、まとめて同時に取りにいく
     const sets = await Promise.all(paths.map(function (p) {
       return api('/api/questions?path=' + encodeURIComponent(p));

@@ -121,8 +121,8 @@ const btnTrendBack = document.getElementById('btn-trend-back');
 const phaseTrend = document.getElementById('phase-trend');
 const trendTiles = document.getElementById('trend-tiles');
 const trendRange = document.getElementById('trend-range');
+const trendLegendChange = document.getElementById('trend-legend-change');
 const trendChartKnowledge = document.getElementById('trend-chart-knowledge');
-const trendChartAverage = document.getElementById('trend-chart-average');
 const trendTable = document.getElementById('trend-table');
 const trendMessage = document.getElementById('trend-message');
 

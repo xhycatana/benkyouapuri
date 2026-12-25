@@ -7,6 +7,7 @@
 //   GET  /api/questions?strip_tags=1   -> 問題集のファイルから、廃止したタグの項目を消す（一度だけ）
 //   GET  /api/questions?path=…&kind=shared -> その問題集の問題のうち、ほかの問題集にも入っている問題（共有している問題）と、その問題集の一覧
 //   GET  /api/questions?kind=shortcuts -> 選択のショートカット
+//   GET  /api/questions?kind=model     -> 全端末で共通の、記憶モデルの数値と、数値を変えた日の一覧
 //   GET  /api/questions?kind=progress  -> 解答履歴の集計
 //   GET  /api/questions?kind=history&month=YYYY-MM -> 解答ログ（月ごと）
 //   GET  /api/questions?kind=historyall -> 解答ログの全部（記憶モデルの自動調整用。問題の ID を番号に置き換えて、小さくして返す）
@@ -21,6 +22,7 @@
 //   POST /api/questions {kind:'move'}           -> 問題集・フォルダを別の場所へ移す（フォルダ名の変更も同じ）。1回のコミットにまとめる。keepOrder で並びを保つ
 //   POST /api/questions {kind:'shortcuts'}      -> 選択のショートカット一覧を保存する（まるごと置き換え）
 //   POST /api/questions {kind:'order'}          -> 一覧の並び順を保存する
+//   POST /api/questions {kind:'model'}          -> 記憶モデルの数値を保存する（後に変えたほうが勝つ）。変えた日も記録する
 //   POST /api/questions {kind:'meta'}           -> 問題集の名前・逆向き許可だけを変える
 //   POST /api/questions {kind:'progress-reset'} -> 指定した問題の成績を消す
 //   DELETE /api/questions?path=…       -> 問題集を削除する
@@ -891,6 +893,66 @@ async function readShortcuts() {
   }
 }
 
+// --- 記憶モデルの数値（全端末で共通） ---
+// { values: { ease, … } | null, changed_at: 最後に変えた日時, changes: [{ date, from, to }]（変えた日ごとに1件。記憶の推移のグラフに印を付ける） }
+const MODEL_FILE = 'model.json';
+const MODEL_RANGES = { ease: [1, 10], lapseKeep: [0, 1], retryBoost: [1, 5], retryPenalty: [0, 1], firstInterval: [0.01, 60] };
+
+// 全部の項目が正しい数のときだけ受け取る（欠けた値で上書きしないため）
+function sanitizeModelValues(v) {
+  if (!v || typeof v !== 'object') return null;
+  const out = {};
+  const ok = Object.keys(MODEL_RANGES).every(function (k) {
+    const x = v[k];
+    if (typeof x !== 'number' || !isFinite(x) || x < MODEL_RANGES[k][0] || x > MODEL_RANGES[k][1]) return false;
+    out[k] = x;
+    return true;
+  });
+  return ok ? out : null;
+}
+
+function sameModelValues(a, b) {
+  return Object.keys(MODEL_RANGES).every(function (k) { return a[k] === b[k]; });
+}
+
+// current に、端末から届いた変更を重ねる。{ model: 新しい中身, changed: 書き込みが要るか }
+function mergeModel(current, body) {
+  const values = sanitizeModelValues(body.values);
+  const at = typeof body.changedAt === 'string' && !isNaN(Date.parse(body.changedAt)) ? body.changedAt : null;
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : null;
+  if (!values || !at || !date) return null;
+  // 通信できなかった端末が、あとから古い変更を送ってきたときは、採らない
+  if (current.values && Date.parse(at) <= Date.parse(current.changed_at)) return { model: current, changed: false };
+
+  const from = current.values || sanitizeModelValues(body.before);   // before が無いのは、最初の登録（変更ではないので、印を付けない）
+  if (current.values && sameModelValues(current.values, values)) return { model: current, changed: false };
+
+  const changes = current.changes.slice();
+  if (from && !sameModelValues(from, values)) {
+    const last = changes[changes.length - 1];
+    if (last && last.date === date) {
+      // 同じ日に何度変えても、印は1つ。その日の初めの数値に戻ったら、印を消す
+      if (sameModelValues(last.from, values)) changes.pop();
+      else changes[changes.length - 1] = { date: date, from: last.from, to: values };
+    } else {
+      changes.push({ date: date, from: from, to: values });
+    }
+  }
+  return { model: { values: values, changed_at: at, changes: changes.slice(-200) }, changed: true };
+}
+
+async function readModel() {
+  const empty = { values: null, changed_at: null, changes: [] };
+  const f = await readFile(MODEL_FILE);
+  if (!f) return empty;
+  try {
+    const j = JSON.parse(f.text);
+    return { values: sanitizeModelValues(j.values), changed_at: j.changed_at || null, changes: Array.isArray(j.changes) ? j.changes : [] };
+  } catch (err) {
+    return empty;
+  }
+}
+
 // --- 記憶の推移（日ごとの記録） ---
 // 1日に1件。その日の問題数（全問題集の合計）と、合計知識量（全問題の「いま思い出せる確率」の合計）。
 // 平均正答確率は 合計知識量 ÷ 問題数 で出せるので、持たない。
@@ -1046,6 +1108,10 @@ module.exports = async (req, res) => {
         return;
       }
 
+      if (req.query.kind === 'model') {
+        res.status(200).json(await readModel());
+        return;
+      }
       if (req.query.kind === 'shortcuts') {
         res.status(200).json(await readShortcuts());
         return;
@@ -1213,6 +1279,18 @@ module.exports = async (req, res) => {
         const r = await moveSets(from, to, { keepOrder: body.keepOrder === true });
         if (r.status === 200) res.status(200).json({ moved: r.moved, from: from, to: to, plan: r.plan });
         else res.status(r.status).json({ error: r.error, moved: 0 });
+        return;
+      }
+
+      // 記憶モデルの数値。新しいほうを残す
+      if (body.kind === 'model') {
+        const merged = mergeModel(await readModel(), body);
+        if (!merged) {
+          res.status(400).json({ error: '記憶モデルの数値が正しくありません。' });
+          return;
+        }
+        if (merged.changed) await writeFile(MODEL_FILE, JSON.stringify(merged.model, null, 2), '記憶モデルの数値を更新');
+        res.status(200).json(Object.assign({ saved: merged.changed }, merged.model));
         return;
       }
 

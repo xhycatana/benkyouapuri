@@ -175,6 +175,64 @@ function parseUploadText(text) {
   return { rows: rows, error: null, format: 'json', parts: split.parts.length };
 }
 
+// 問題の一覧を、parseQuestionJSON で読める形（見出し付きの入れ子の JSON）の文章にする（ダウンロード用）。
+// 読み直したときに、問題の中身と順番が変わらないようにする。1つのオブジェクトに入れられないとき
+// （同じ鍵がぶつかる・前に出た見出しがあとでまた出る・数字だけの鍵は並びが勝手に変わる）は、
+// そこで次のオブジェクトを始める（取り込みは、JSON を続けて並べたものを読める）。
+function questionsToJSONText(questions) {
+  // JavaScript のオブジェクトは、整数の形の鍵を、先に小さい順で並べる
+  const isIndexKey = function (k) { return /^(0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295; };
+
+  // 末尾に足しても順番が保たれるときだけ足して、true を返す
+  function append(tree, lines, value) {
+    let node = tree;
+    let i = 0;
+    // いちばん後ろの見出しと同じあいだは、その中へ入る
+    while (i < lines.length - 1) {
+      const last = Array.from(node.keys()).pop();
+      if (last !== lines[i] || !(node.get(last) instanceof Map)) break;
+      node = node.get(last);
+      i++;
+    }
+    const key = lines[i];
+    if (node.has(key)) return false;
+    const keys = Array.from(node.keys());
+    if (isIndexKey(key)) {
+      if (!keys.every(function (k) { return isIndexKey(k) && Number(k) < Number(key); })) return false;
+    }
+    for (; i < lines.length - 1; i++) {
+      const child = new Map();
+      node.set(lines[i], child);
+      node = child;
+    }
+    node.set(lines[lines.length - 1], value);
+    return true;
+  }
+
+  function write(node, indent) {
+    const inner = indent + '  ';
+    const body = Array.from(node.entries()).map(function (e) {
+      const v = e[1] instanceof Map ? write(e[1], inner) : JSON.stringify(e[1]);
+      return inner + JSON.stringify(e[0]) + ': ' + v;
+    });
+    return '{\n' + body.join(',\n') + '\n' + indent + '}';
+  }
+
+  const trees = [];
+  let tree = null;
+  questions.forEach(function (q) {
+    const lines = String(q.question).replace(/\r\n/g, '\n').split('\n');
+    const answer = String(q.answer || '');
+    const value = q.commentary ? [answer, String(q.commentary)] : answer;
+    if (!tree || !append(tree, lines, value)) {
+      tree = new Map();
+      trees.push(tree);
+      append(tree, lines, value);
+    }
+  });
+  return trees.map(function (t) { return write(t, ''); }).join('\n') + '\n';
+}
+
 // 答えを「／」で複数の答えに分ける（意味を複数答えさせる問題など）。
 // 「／」を含む答えを書きたい場合は「／／」と重ねると、区切りではなく
 // そのまま「／」1文字として扱う（CSVの "" と同じ、重ねてエスケープする方式）。

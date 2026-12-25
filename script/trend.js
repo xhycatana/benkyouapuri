@@ -1,6 +1,6 @@
-// 記憶の推移。全問題集の問題数・平均正答確率・合計知識量を、日ごとに記録してグラフにする。
+// 記憶の推移。全問題集の問題数と、解ける問題数の予測を、日ごとに記録してグラフにする。
 // ----------------------------------------------------------------------
-// 合計知識量 ＝ 全問題の「いま思い出せる確率」の合計（＝ 問題数 × 平均正答確率）。
+// 解ける問題数の予測（コードでは knowledge）＝ 全問題の「いま思い出せる確率」の合計（＝ 問題数 × 平均正答確率）。
 // 「いま思い出せる問題が、だいたい何問か」を表す。まだ解いていない問題は 0% として数える。
 //
 // 確率は時間とともに下がり続けるので、サーバーは計算できない（解答履歴と全問題を見て、時刻を決めて計算する）。
@@ -19,11 +19,17 @@
 
 const STORAGE_KEY_QUESTION_IDS = 'flashmemo_question_ids';
 const STORAGE_KEY_SNAPSHOT_LAST = 'flashmemo_snapshot_last';
+const STORAGE_KEY_SNAPSHOT_PENDING = 'flashmemo_snapshot_pending';
 const SNAPSHOT_MIN_INTERVAL_MS = 10 * 60 * 1000;   // 同じ日に何度も送らないよう、前回から空ける間隔
+const SNAPSHOT_RETRY_MS = 60 * 1000;               // 送れなかったとき、少し待って送り直す
+const SNAPSHOT_RETRY_MAX = 3;                      // 続けて送り直す回数（そのあとは、次の記録の機会に送る）
 
 let snapshotTimer = null;
-let snapshotBusy = false;
-
+let snapshotSending = null;      // 控えを送っている最中の通信
+let snapshotRetryTimer = null;
+let snapshotRetries = 0;
+let snapshotCheckedDay = null;   // 過去の日の確定を終えた日（"YYYY-MM-DD"）。日が変わったら、もう一度確かめる
+let snapshotFinalizing = null;
 function readIdCache() {
   try {
     const j = JSON.parse(localStorage.getItem(STORAGE_KEY_QUESTION_IDS) || 'null');
@@ -36,7 +42,19 @@ function writeIdCache(cache) {
 }
 
 // 一覧にある全問題集の問題IDを集める。{ ok: すべて取れたか, byPath: { path: { updated_at, count, ids } } }
-async function ensureQuestionIds() {
+// 起動直後は、記憶の推移と、一覧の予測の両方が呼ぶので、読み込み中なら、同じ結果を待つ（二重に読まない）
+let questionIdsLoading = null;   // { key: そのときの一覧の目印, promise }
+function ensureQuestionIds() {
+  const key = JSON.stringify(libraryIndex.sets.map(function (s) { return [s.path, s.updated_at || null, s.count || 0]; }));
+  if (!questionIdsLoading || questionIdsLoading.key !== key) {
+    const job = { key: key };
+    job.promise = loadQuestionIds().finally(function () { if (questionIdsLoading === job) questionIdsLoading = null; });
+    questionIdsLoading = job;
+  }
+  return questionIdsLoading.promise;
+}
+
+async function loadQuestionIds() {
   const cache = readIdCache();
   const next = {};
   const todo = [];
@@ -58,7 +76,8 @@ async function ensureQuestionIds() {
         };
       } catch (err) {
         if (err.unauthorized) throw err;
-        ok = false;   // 1つでも取れないと、問題数が欠けた値になる。その日は記録しない
+        if (cache[s.path] && Array.isArray(cache[s.path].ids)) next[s.path] = cache[s.path];   // 読めないときは、前の控えで数える（次は読み直す）
+        else ok = false;   // 控えも無いと、問題数が欠けた値になる。この回は記録しない
       }
     }));
   }
@@ -105,16 +124,79 @@ function addDaysKey(dateKey, n) {
   return localDateKey(new Date(p[0], p[1] - 1, p[2] + n));
 }
 
-let snapshotFinalizedAt = 0;   // 前回、過去の日を確定させた時刻。続けて何度も走らせない
+// --- 送る値の控え ---
+// 値は計算した時点で端末に控え、送れるまで残す。通信の失敗や、ほかの保存と重なって書き込めなかったときに、その日が抜けないようにする。
+function readPendingSnapshots() {
+  try {
+    const j = JSON.parse(localStorage.getItem(STORAGE_KEY_SNAPSHOT_PENDING) || '[]');
+    return Array.isArray(j) ? j : [];
+  } catch (err) { return []; }
+}
+
+function writePendingSnapshots(list) {
+  try { localStorage.setItem(STORAGE_KEY_SNAPSHOT_PENDING, JSON.stringify(list.slice(-400))); } catch (err) {}
+}
+
+// 同じ日の控えは置き換える。確定した値（final）は、途中の値で置き換えない
+function queueSnapshots(entries) {
+  const list = readPendingSnapshots();
+  entries.forEach(function (e) {
+    const at = list.findIndex(function (x) { return x.date === e.date; });
+    if (at < 0) list.push(e);
+    else if (e.final || !list[at].final) list[at] = e;
+  });
+  list.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+  writePendingSnapshots(list);
+}
+
+// 控えを送る。送っている最中に呼ばれたら、その通信を待つ
+function flushSnapshots() {
+  if (snapshotSending) return snapshotSending;
+  const sent = readPendingSnapshots();
+  if (sent.length === 0 || !getPassphrase()) return Promise.resolve();
+  clearTimeout(snapshotRetryTimer);
+  snapshotSending = api('/api/questions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'snapshot', entries: sent })
+  }).then(function () {
+    snapshotSending = null;
+    snapshotRetries = 0;
+    // 送った分だけを控えから外す（送っている間に変わった値は、残して続けて送る）
+    const done = {};
+    sent.forEach(function (e) { done[JSON.stringify(e)] = true; });
+    const rest = readPendingSnapshots().filter(function (e) { return !done[JSON.stringify(e)]; });
+    writePendingSnapshots(rest);
+    if (rest.length > 0) return flushSnapshots();
+  }, function (err) {
+    snapshotSending = null;
+    if (!err.unauthorized && snapshotRetries < SNAPSHOT_RETRY_MAX) {
+      snapshotRetries++;
+      snapshotRetryTimer = setTimeout(function () { flushSnapshots().catch(function () {}); }, SNAPSHOT_RETRY_MS);
+    }
+    throw err;
+  });
+  return snapshotSending;
+}
 
 // 過去の日の値を、その日の終わりの時刻で確定させる（開かなかった日も埋める）。
-// 開いた直後、解き始める前に呼ぶ。成績は、呼んだ時点のものを使う。
-async function finalizePastSnapshots() {
-  if (!getPassphrase() || libraryIndex.sets.length === 0) return;
-  if (Date.now() - snapshotFinalizedAt < 60000) return;
-  snapshotFinalizedAt = Date.now();
+// 解き始める前に呼ぶ（起動直後・アプリに戻ったとき・出題を始めるとき）。同じ日のうちは、1回だけ。
+// refresh が true のときは、ほかの端末で解いた分を、先に読み直す（起動直後は、読んだばかりなので要らない）。
+function finalizePastSnapshots(refresh) {
+  if (snapshotFinalizing) return snapshotFinalizing;
+  const today = localDateKey(new Date());
+  if (snapshotCheckedDay === today || !getPassphrase() || !progressReady || libraryIndex.sets.length === 0) return Promise.resolve();
+  // 成績は、呼んだ時点のものを控える（このあと解いた分が混ざると、前の日を出せなくなる）
+  const stats = Object.assign({}, progressStats);
+  snapshotFinalizing = finalizeDays(today, stats, refresh).finally(function () { snapshotFinalizing = null; });
+  return snapshotFinalizing;
+}
 
-  const stats = Object.assign({}, progressStats);   // 通信の間に新しい成績が入っても、この時点の値で計算する
+async function finalizeDays(today, stats, refresh) {
+  if (refresh) {
+    const remote = await api('/api/questions?kind=progress');
+    mergeProgress(stats, (remote && remote.stats) || {});
+  }
   let lastAnswered = 0;
   Object.keys(stats).forEach(function (id) {
     const t = stats[id] && stats[id].last_answered_at ? Date.parse(stats[id].last_answered_at) : 0;
@@ -122,78 +204,75 @@ async function finalizePastSnapshots() {
   });
 
   const data = await api('/api/questions?kind=snapshots');
-  const entries = (data && data.entries) || [];
-  if (entries.length === 0) return;   // 記録を取り始める前の日は、遡らない
-
+  // サーバーにある記録と、まだ送れていない控えを合わせて見る
+  const entries = ((data && data.entries) || []).concat(readPendingSnapshots());
   const byDate = {};
-  entries.forEach(function (e) { byDate[e.date] = e; });
-  const first = entries.reduce(function (min, e) { return e.date < min ? e.date : min; }, entries[0].date);
-  const today = localDateKey(new Date());
+  let first = today;
+  entries.forEach(function (e) {
+    if (!byDate[e.date] || e.final) byDate[e.date] = e;
+    if (e.date < first) first = e.date;
+  });
 
-  const need = [];
+  const need = [];   // 記録を取り始める前の日は、遡らない
   for (let d = first, guard = 0; d < today && guard < 400; d = addDaysKey(d, 1), guard++) {
     const e = byDate[d];
     if (e && e.final) continue;                // 確定済み
     if (dayEndMs(d) < lastAnswered) continue;  // その日の後に解いた成績が混ざっているので、正確には出せない
     need.push(d);
   }
-  if (need.length === 0) return;
-
-  const ids = await ensureQuestionIds();
-  if (!ids.ok) return;
-  const out = need.map(function (d) {
-    const snap = computeSnapshot(ids.byPath, stats, dayEndMs(d));
-    return { date: d, total: snap.total, knowledge: roundKnowledge(snap.knowledge), final: true };
-  });
-  await api('/api/questions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind: 'snapshot', entries: out })
-  });
+  if (need.length > 0) {
+    const ids = await ensureQuestionIds();
+    if (!ids.ok) return;
+    queueSnapshots(need.map(function (d) {
+      const snap = computeSnapshot(ids.byPath, stats, dayEndMs(d));
+      return { date: d, total: snap.total, knowledge: roundKnowledge(snap.knowledge), final: true };
+    }));
+  }
+  snapshotCheckedDay = today;
+  await flushSnapshots();
 }
 
 function readLastSnapshot() {
   try { return JSON.parse(localStorage.getItem(STORAGE_KEY_SNAPSHOT_LAST) || 'null'); } catch (err) { return null; }
 }
 
-// いまの状態を、今日の記録として送る。force が true のときは、間隔をおかずに送る（グラフを開くとき）
+// いまの状態を、今日の記録にする。値は先に端末へ控えてから送る。
+// force が true のときは、間隔をおかずに送る（グラフを開くとき・アプリを閉じる／切り替えるとき）
 async function recordSnapshot(force) {
-  if (snapshotBusy || !getPassphrase() || libraryIndex.sets.length === 0) return;
-  snapshotBusy = true;
+  if (!getPassphrase() || !progressReady || libraryIndex.sets.length === 0) return;   // 成績を読み込む前は、0 を記録してしまう
   try {
+    const stats = Object.assign({}, progressStats);
+    const now = new Date();
     const ids = await ensureQuestionIds();
     if (!ids.ok) return;
-    const snap = computeSnapshot(ids.byPath, progressStats);
-    const date = localDateKey(new Date());
+    const snap = computeSnapshot(ids.byPath, stats, now.getTime());
+    const date = localDateKey(now);
     const knowledge = roundKnowledge(snap.knowledge);
 
     const last = readLastSnapshot();
-    if (last && last.date === date) {
-      if (last.total === snap.total && Math.abs(last.knowledge - knowledge) < 0.05) return;   // 変わっていない
-      if (!force && Date.now() - last.at < SNAPSHOT_MIN_INTERVAL_MS) return;
+    const sameDay = last && last.date === date;
+    const unchanged = sameDay && last.total === snap.total && Math.abs(last.knowledge - knowledge) < 0.05;
+    if (!unchanged) {
+      queueSnapshots([{ date: date, total: snap.total, knowledge: knowledge }]);
+      // at は、最後に送った（送ろうとした）時刻
+      const soon = !force && sameDay && now.getTime() - last.at < SNAPSHOT_MIN_INTERVAL_MS;
+      try {
+        localStorage.setItem(STORAGE_KEY_SNAPSHOT_LAST, JSON.stringify({ date: date, total: snap.total, knowledge: knowledge, at: soon ? last.at : now.getTime() }));
+      } catch (err) {}
+      if (soon) return;   // 控えてあるので、次の機会に送る
     }
-    await api('/api/questions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'snapshot', date: date, total: snap.total, knowledge: knowledge })
-    });
-    try {
-      localStorage.setItem(STORAGE_KEY_SNAPSHOT_LAST, JSON.stringify({ date: date, total: snap.total, knowledge: knowledge, at: Date.now() }));
-    } catch (err) {}
+    await flushSnapshots();
   } catch (err) {
-    // 失敗しても解くことには影響させない。次の機会に送る
-  } finally {
-    snapshotBusy = false;
+    // 失敗しても解くことには影響させない。控えは残るので、次の機会に送る
   }
 }
 
 // 一覧と成績を読み込んだ直後に呼ぶ。まず過去の日を確定させ、そのあと今日の値を記録する
 async function startupSnapshots() {
   try {
-    await finalizePastSnapshots();
+    await finalizePastSnapshots(false);
   } catch (err) {
-    // 失敗しても解くことには影響させない。次に開いたときにやり直す
-    snapshotFinalizedAt = 0;
+    // 失敗しても解くことには影響させない。次の機会にやり直す
   }
   scheduleSnapshot();
 }
@@ -204,6 +283,13 @@ function scheduleSnapshot() {
   snapshotTimer = setTimeout(function () { recordSnapshot(false); }, 3000);
 }
 
+// iPad では、アプリに戻っても読み込み直されないことがある。切り替えるときと、戻ったときにも記録する
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') { recordSnapshot(true); return; }
+  updateSetPredictions();
+  finalizePastSnapshots(true).catch(function () {}).then(function () { recordSnapshot(false); });
+});
+
 
 // --- 表示 ---
 const TREND_INK = '#0f172a';     // 主な線（slate-900）
@@ -213,6 +299,23 @@ const TREND_TEXT = '#64748b';
 
 let trendEntries = [];      // サーバーから読んだ日ごとの記録（古い順）
 let trendRangeDays = 90;    // 表示する期間（日）。0 なら全期間
+let trendChanges = [];      // 記憶モデルの数値を変えた日 [{ date, from, to }]（古い順）
+
+const TREND_MODEL_NAMES = [['ease', '伸び'], ['lapseKeep', '残す割合'], ['retryBoost', '解き直しの伸び'], ['retryPenalty', '解き直しの失敗'], ['firstInterval', '初回の寿命']];
+
+// その日に変わった数値を「伸び 2.5→2.9」の形にする
+function trendChangeText(c) {
+  return TREND_MODEL_NAMES.filter(function (n) { return c.from && c.to && c.from[n[0]] !== c.to[n[0]]; }).map(function (n) {
+    const f = function (v) { return n[0] === 'lapseKeep' ? Math.round(v * 100) + '%' : String(Math.round(v * 100) / 100); };
+    return n[1] + ' ' + f(c.from[n[0]]) + '→' + f(c.to[n[0]]);
+  });
+}
+
+// entries の i 番目の記録の日までに（ひとつ前の記録の日より後に）変えた数値
+function trendChangesAt(entries, i) {
+  if (i === 0) return trendChanges.filter(function (c) { return c.date === entries[0].date; });
+  return trendChanges.filter(function (c) { return c.date > entries[i - 1].date && c.date <= entries[i].date; });
+}
 
 function trendDateMs(key) { return Date.parse(key + 'T00:00:00'); }
 
@@ -274,6 +377,13 @@ function drawTrendChart(box, entries, series, yMax, fmtY, fmtTip, labels) {
     const t = svgNode('text', { x: xOf(times[i]), y: H - 6, 'text-anchor': i === 0 && entries.length > 1 ? 'start' : (i === entries.length - 1 && entries.length > 1 ? 'end' : 'middle'), 'font-size': 10, fill: TREND_TEXT });
     t.textContent = trendShortDate(entries[i].date);
     svg.appendChild(t);
+  });
+
+  // 記憶モデルの数値を変えた日には、点線を引く（値の変化が、数値を変えたためかを見分けられるように）
+  trendChanges.forEach(function (c) {
+    const t = trendDateMs(c.date);
+    if (t < tMin || t > tMax) return;
+    svg.appendChild(svgNode('line', { x1: xOf(t), x2: xOf(t), y1: m.t, y2: H - m.b, stroke: TREND_TEXT, 'stroke-width': 1.5, 'stroke-dasharray': '2 3', 'class': 'trend-change' }));
   });
 
   // 線。後ろの系列（薄い方）から描いて、主な線を上に重ねる
@@ -342,6 +452,12 @@ function drawTrendChart(box, entries, series, yMax, fmtY, fmtTip, labels) {
       r.textContent = line;
       tip.appendChild(r);
     });
+    trendChangesAt(entries, best).forEach(function (c) {
+      const r = document.createElement('div');
+      r.className = 'text-slate-500';
+      r.textContent = '┆ 数値を変更: ' + trendChangeText(c).join('、');
+      tip.appendChild(r);
+    });
     tip.classList.remove('hidden');
     tip.style.top = '4px';
     tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, cx + 10)) + 'px';
@@ -378,7 +494,7 @@ function renderTrendTiles(entries) {
        prev ? '前回比 ' + sign(last.total - prev.total, fmtCount(Math.abs(last.total - prev.total)) + '問') : trendShortDate(last.date) + ' 時点');
   tile('平均正答確率', fmtPercent(trendAverage(last)),
        prev ? '前回比 ' + sign(trendAverage(last) - trendAverage(prev), (Math.round(Math.abs(trendAverage(last) - trendAverage(prev)) * 1000) / 10) + '点') : trendShortDate(last.date) + ' 時点');
-  tile('合計知識量', fmtKnowledge(last.knowledge) + '問',
+  tile('解ける問題数（予測）', fmtKnowledge(last.knowledge) + '問',
        prev ? '前回比 ' + sign(last.knowledge - prev.knowledge, fmtKnowledge(Math.abs(last.knowledge - prev.knowledge)) + '問') : trendShortDate(last.date) + ' 時点');
 }
 
@@ -398,7 +514,6 @@ function drawTrend() {
   const entries = visibleTrendEntries();
   trendTiles.innerHTML = '';
   trendChartKnowledge.innerHTML = '';
-  trendChartAverage.innerHTML = '';
   trendTable.innerHTML = '';
 
   if (trendEntries.length === 0) {
@@ -412,30 +527,28 @@ function drawTrend() {
   setMessage(trendMessage, '');
 
   renderTrendTiles(entries);
+  // 表示している期間に、数値を変えた日があるときだけ、凡例を出す
+  trendLegendChange.classList.toggle('hidden', !trendChanges.some(function (c) {
+    return c.date >= entries[0].date && c.date <= entries[entries.length - 1].date;
+  }));
 
-  // 問題数と合計知識量は、同じ「問」の単位なので1つのグラフ（縦軸は共通）
+  // 問題数と解ける問題数は、同じ「問」の単位なので1つのグラフ（縦軸は共通）
   const yMax = niceCeil(Math.max.apply(null, entries.map(function (e) { return e.total; })));
   drawTrendChart(trendChartKnowledge, entries, [
-    { name: '知識量', color: TREND_INK, values: entries.map(function (e) { return e.knowledge; }) },
+    { name: '解ける数', color: TREND_INK, values: entries.map(function (e) { return e.knowledge; }) },
     { name: '問題数', color: TREND_SUB, values: entries.map(function (e) { return e.total; }) }
   ], yMax, fmtCount, function (e) {
-    return ['合計知識量 ' + fmtKnowledge(e.knowledge) + '問', '問題数 ' + fmtCount(e.total) + '問'];
+    return ['解ける問題数（予測） ' + fmtKnowledge(e.knowledge) + '問', '問題数 ' + fmtCount(e.total) + '問'];
   }, true);
-
-  // 平均正答確率は単位が違う（%）ので、別のグラフ。0〜100% に固定して、高さがそのまま割合になるようにする
-  drawTrendChart(trendChartAverage, entries, [
-    { name: '平均', color: TREND_INK, values: entries.map(trendAverage) }
-  ], 1, function (v) { return Math.round(v * 100) + '%'; }, function (e) {
-    return ['平均正答確率 ' + fmtPercent(trendAverage(e))];
-  }, false);
 
   // 数値の表（新しい日から）
   const head = makeEl('div', 'grid grid-cols-4 gap-2 py-1 border-b border-slate-300 font-bold text-slate-500');
-  ['日付', '問題数', '平均正答確率', '合計知識量'].forEach(function (h, i) { head.appendChild(makeEl('span', i ? 'text-right' : '', h)); });
+  ['日付', '問題数', '平均正答確率', '解ける数（予測）'].forEach(function (h, i) { head.appendChild(makeEl('span', i ? 'text-right' : '', h)); });
   trendTable.appendChild(head);
-  entries.slice().reverse().forEach(function (e) {
+  entries.slice().reverse().forEach(function (e, k) {
+    const changed = trendChangesAt(entries, entries.length - 1 - k);
     const row = makeEl('div', 'grid grid-cols-4 gap-2 py-1 border-b border-slate-100 font-mono text-slate-600');
-    [formatStudyDateLabel(e.date), fmtCount(e.total), fmtPercent(trendAverage(e)), fmtKnowledge(e.knowledge)].forEach(function (c, i) {
+    [formatStudyDateLabel(e.date) + (changed.length ? ' ┆' : ''), fmtCount(e.total), fmtPercent(trendAverage(e)), fmtKnowledge(e.knowledge)].forEach(function (c, i) {
       row.appendChild(makeEl('span', i ? 'text-right' : '', c));
     });
     trendTable.appendChild(row);
@@ -446,12 +559,14 @@ async function renderTrendView() {
   setMessage(trendMessage, '読み込み中…');
   trendTiles.innerHTML = '';
   trendChartKnowledge.innerHTML = '';
-  trendChartAverage.innerHTML = '';
   trendTable.innerHTML = '';
   renderTrendRangeButtons();
   try {
     await recordSnapshot(true);   // 開いた時点の状態も、今日の記録にしてから読む
+    const model = api('/api/questions?kind=model').catch(function () { return null; });   // 印が読めなくても、グラフは出す
     const data = await api('/api/questions?kind=snapshots');
+    const m = await model;
+    trendChanges = (m && Array.isArray(m.changes)) ? m.changes : [];
     trendEntries = ((data && data.entries) || []).filter(function (e) {
       return e && typeof e.date === 'string' && Number.isFinite(e.total) && Number.isFinite(e.knowledge);
     }).sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
