@@ -134,6 +134,7 @@ const phaseTrend = document.getElementById('phase-trend');
 const trendTiles = document.getElementById('trend-tiles');
 const trendRange = document.getElementById('trend-range');
 const trendLegendChange = document.getElementById('trend-legend-change');
+const trendTrash = document.getElementById('trend-trash');
 const trendChartKnowledge = document.getElementById('trend-chart-knowledge');
 const trendTable = document.getElementById('trend-table');
 const trendMessage = document.getElementById('trend-message');

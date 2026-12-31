@@ -13,6 +13,63 @@ let libraryIndex = { sets: [] };
 let selection = {};
 let closedFolders = {};       // 閉じているフォルダ（既定は開いた状態）
 
+// ごみ箱（もう解かなくてもいい問題集の置き場）。一番上の階層の「ごみ箱」フォルダがそれ。出し入れは、管理ページの「移動」。
+// 一覧では、ほかとは別の木として下に置き、上の「全部を選ぶ」には含めない。記憶の推移も、ふだんは数えない。
+const TRASH_FOLDER = 'ごみ箱';
+closedFolders[TRASH_FOLDER] = true;   // ごみ箱は、ふだん閉じておく
+
+function isTrashPath(path) { return path === TRASH_FOLDER || path.indexOf(TRASH_FOLDER + '/') === 0; }
+
+// 木から、ごみ箱を取り分ける（root.trash に移す）。無ければ、空のごみ箱を付ける
+function splitTrash(root) {
+  const at = root.folders.findIndex(function (f) { return f.key === TRASH_FOLDER; });
+  root.trash = at >= 0 ? root.folders[at] : { name: TRASH_FOLDER, key: TRASH_FOLDER, folders: [], items: [], order: [] };
+  if (at >= 0) root.folders.splice(at, 1);
+  root.order = root.order.filter(function (e) { return !(e.folder && e.folder.key === TRASH_FOLDER); });
+  return root;
+}
+
+function makeTrashIcon(className) {
+  const box = document.createElement('span');
+  box.className = 'flex shrink-0';
+  box.innerHTML = '<svg class="' + className + '" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>';
+  return box;
+}
+
+// ごみ箱の行。上の名前の無い行と同じ形（チェックで中の全部を選ぶ）で、ごみ箱の絵を付ける。▸ で中を開く
+function renderTrashRow(trash, container) {
+  const row = makeEl('div', 'w-full flex items-center py-1.5 mt-3 border-t border-slate-100 hover:bg-slate-50');
+  row.style.position = 'relative';
+  const box = makeFolderCheckbox(trash, true);
+  box.classList.add('mr-2');
+  box.title = 'ごみ箱の問題集をすべて選ぶ／外す';
+  row.appendChild(box);
+
+  const hasItems = trash.order.length > 0;
+  const isClosed = closedFolders[TRASH_FOLDER] === true;
+  const toggle = makeEl('button', 'flex-1 flex items-center gap-1 text-left text-slate-400 focus:outline-none');
+  toggle.title = 'ごみ箱';
+  toggle.appendChild(makeTrashIcon('w-4 h-4'));
+  if (hasItems) toggle.appendChild(makeEl('span', '', isClosed ? '▸' : '▾'));
+  toggle.addEventListener('click', function () {
+    closedFolders[TRASH_FOLDER] = !isClosed;
+    renderLibrary();
+  });
+  row.appendChild(toggle);
+
+  if (hasItems && !isClosed) {
+    const line = makeEl('div', 'absolute bg-slate-400 pointer-events-none');
+    line.style.left = '10px';
+    line.style.top = 'calc(50% + 10px)';
+    line.style.bottom = '0';
+    line.style.width = '1px';
+    row.appendChild(line);
+  }
+  container.appendChild(row);
+  if (hasItems && !isClosed) renderNode(trash, container, 0);
+}
+
+
 function isSelected(path) {
   const s = selection[path];
   return !!(s && (s.normal || s.swap));
@@ -284,6 +341,7 @@ function makeFolderCheckbox(folder, isRoot) {
   svg.appendChild(path);
   btn.appendChild(svg);
 
+  if (sets.length === 0) btn.classList.add('opacity-30', 'pointer-events-none');   // 中身が無い（空のごみ箱など）
   btn.addEventListener('click', function () {
     const turnOn = state !== 'on';
     // 選ぶときは、まだ選んでいない問題集を「そのまま」で選ぶ（すでに選んでいる向きは、そのまま残す）。外すときは、逆向きも含めて、すべて外す
@@ -407,9 +465,10 @@ function renderLibrary() {
   if (libraryIndex.sets.length === 0) {
     setTreeMessage('まだ問題集がありません。「問題集を追加」から登録してください。');
   } else {
-    const root = buildTree(sets);
+    const root = splitTrash(buildTree(sets));
     renderRootRow(root, libraryTree);
     renderNode(root, libraryTree, 0);
+    renderTrashRow(root.trash, libraryTree);
   }
   libraryTree.scrollTop = scrollTop;
   updateSetPredictions();

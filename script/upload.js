@@ -31,7 +31,7 @@ function showUploadFolder(selected) {
     uploadFolderSelect.appendChild(o);
   };
   add('', '（一番上）');
-  const paths = collectFolderPaths();
+  const paths = collectFolderPaths().filter(function (fp) { return !isTrashPath(fp[0]); });   // ごみ箱には、追加しない
   paths.forEach(function (fp) { add(fp[0], '　'.repeat(fp[1]) + fp[0].split('/').pop()); });
   uploadFolderSelect.value = paths.some(function (fp) { return fp[0] === selected; }) ? selected : '';
   uploadNewFolder.value = '';

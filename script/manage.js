@@ -42,6 +42,7 @@ function flattenTree(node) {
   node.order.forEach(function (e) {
     out = out.concat(e.folder ? flattenTree(e.folder) : [e.item]);
   });
+  if (node.trash) out = out.concat(flattenTree(node.trash));   // 取り分けたごみ箱は、いちばん後ろ
   return out;
 }
 
@@ -192,8 +193,24 @@ function renderManage() {
     manageTree.appendChild(makeEl('p', 'text-xs text-slate-400', 'まだ問題集がありません。'));
     return;
   }
-  const root = buildTree(libraryIndex.sets);
+  const root = splitTrash(buildTree(libraryIndex.sets));
   renderManageNode(root, manageTree, 0, root, []);
+
+  // ごみ箱は、下に分けて置く（ごみ箱そのものは、名前の変更・移動・並べ替えをしない。中の項目は、ふだんと同じ）
+  const isClosed = closedFolders[TRASH_FOLDER] === true;
+  const hasItems = root.trash.order.length > 0;
+  const row = makeEl('div', 'flex items-center py-1 mt-3 border-t border-slate-100');
+  const toggle = makeEl('button', 'h-7 flex items-center gap-1 text-slate-400 hover:text-black focus:outline-none');
+  toggle.title = 'ごみ箱';
+  toggle.appendChild(makeTrashIcon('w-5 h-5'));
+  toggle.appendChild(makeEl('span', '', !hasItems ? '（空）' : isClosed ? '▸' : '▾'));
+  toggle.addEventListener('click', function () {
+    closedFolders[TRASH_FOLDER] = !isClosed;
+    renderManage();
+  });
+  row.appendChild(toggle);
+  manageTree.appendChild(row);
+  if (hasItems && !isClosed) renderManageNode(root.trash, manageTree, 0, root, []);
 }
 
 async function renameSet(set, input) {
@@ -1042,11 +1059,17 @@ function renderMoveList() {
 
   const here = pathDir(moveState.from);   // いまの場所（親のフォルダ）
   choose('', 'いちばん上（フォルダなし）', 0, here === '' ? 'いまの場所' : '');
-  collectFolderPaths().forEach(function (fp) {
-    const path = fp[0];
+  const pick = function (path, depth) {
     if (moveState.isFolder && isSameOrUnder(path, moveState.from)) return;   // 自分自身と、自分の下は、移動先にしない
-    choose(path, pathName(path), fp[1] + 1, path === here ? 'いまの場所' : '');
-  });
+    choose(path, path === TRASH_FOLDER ? 'ごみ箱' : pathName(path), depth, path === here ? 'いまの場所' : '');
+  };
+  const folders = collectFolderPaths();
+  folders.forEach(function (fp) { if (!isTrashPath(fp[0])) pick(fp[0], fp[1] + 1); });
+  // ごみ箱は、いちばん下。中身が無くても、移動先に選べる
+  pick(TRASH_FOLDER, 0);
+  const row = moveList.lastChild;
+  if (row) { row.classList.add('mt-2', 'border-t', 'border-slate-200'); row.insertBefore(makeTrashIcon('w-4 h-4 mr-1'), row.firstChild); }
+  folders.forEach(function (fp) { if (fp[0] !== TRASH_FOLDER && isTrashPath(fp[0])) pick(fp[0], fp[1]); });
 }
 
 function updateMovePreview() {
@@ -1142,6 +1165,11 @@ async function runMove(from, to, title) {
     });
     showMoveFinishing();
     remapPathKeys(from, to);   // 選択・フォルダの開閉を、新しい場所へ付け替える
+    if (isTrashPath(to) && !isTrashPath(from)) {
+      // ごみ箱へ入れたものは、選択を外す（気づかずに出題しないように）
+      Object.keys(selection).forEach(function (p) { if (isSameOrUnder(p, to)) delete selection[p]; });
+    }
+    closedFolders[TRASH_FOLDER] = closedFolders[TRASH_FOLDER] !== false;
     await loadLibrary();
     renderManage();
     closeMoveProgress();

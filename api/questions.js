@@ -1053,6 +1053,13 @@ function sanitizeSnapshotEntry(e) {
   if (!DATE_RE.test(date) || !Number.isInteger(total) || total < 0 || total > 1e7 ||
       !isFinite(knowledge) || knowledge < 0 || knowledge > total + 1e-6) return null;
   const out = { date: date, total: total, knowledge: Math.round(knowledge * 100) / 100 };
+  // ごみ箱の中の分（ごみ箱に何かあるときだけ）
+  const trashTotal = Number(e.trashTotal), trashKnowledge = Number(e.trashKnowledge);
+  if (Number.isInteger(trashTotal) && trashTotal > 0 && trashTotal <= 1e7 &&
+      isFinite(trashKnowledge) && trashKnowledge >= 0 && trashKnowledge <= trashTotal + 1e-6) {
+    out.trashTotal = trashTotal;
+    out.trashKnowledge = Math.round(trashKnowledge * 100) / 100;
+  }
   if (e.final === true) out.final = true;
   return out;
 }
@@ -1269,7 +1276,7 @@ module.exports = async (req, res) => {
           if (at >= 0) {
             const ex = current.entries[at];
             if (ex.final && !e.final) return;
-            if (ex.total === e.total && ex.knowledge === e.knowledge && !!ex.final === !!e.final) return;
+            if (ex.total === e.total && ex.knowledge === e.knowledge && ex.trashTotal === e.trashTotal && ex.trashKnowledge === e.trashKnowledge && !!ex.final === !!e.final) return;
             current.entries[at] = e;
           } else {
             current.entries.push(e);

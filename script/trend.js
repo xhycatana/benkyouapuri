@@ -92,23 +92,35 @@ function computeSnapshot(byPath, stats, atMs) {
   const swappable = {};
   libraryIndex.sets.forEach(function (s) { if (s.allowSwap) swappable[s.path] = true; });
 
-  let total = 0, knowledge = 0;
+  // ごみ箱の外の分と、ごみ箱の中の分を、分けて数える。両方にある問題は、外の分に数える
+  const sum = { total: 0, knowledge: 0, trashTotal: 0, trashKnowledge: 0 };
   const seen = {};   // 同じ問題（ID が同じ）が、複数の問題集に入っているときは、1問として数える
-  const count = function (id) {
+  const count = function (id, trash) {
     if (seen[id]) return;
     seen[id] = true;
-    total++;
+    sum[trash ? 'trashTotal' : 'total']++;
     const st = stats[id];
     // 解いたことのない問題は 0。calculateProbability が読むのは、この2つだけ
-    if (st) knowledge += calculateProbability({ last_answered_at: st.last_answered_at, lifespan: st.lifespan }, atMs);
+    if (st) sum[trash ? 'trashKnowledge' : 'knowledge'] += calculateProbability({ last_answered_at: st.last_answered_at, lifespan: st.lifespan }, atMs);
   };
-  Object.keys(byPath).forEach(function (path) {
-    byPath[path].ids.forEach(function (id) {
-      count(id);
-      if (swappable[path]) count(id + ':swap');
+  [false, true].forEach(function (trash) {
+    Object.keys(byPath).forEach(function (path) {
+      if (isTrashPath(path) !== trash) return;
+      byPath[path].ids.forEach(function (id) {
+        count(id, trash);
+        if (swappable[path]) count(id + ':swap', trash);
+      });
     });
   });
-  return { total: total, knowledge: knowledge };
+  return sum;
+}
+
+// 1日分の記録にする（ごみ箱に何も無ければ、ごみ箱の項目は持たない）
+function snapshotEntry(date, snap, final) {
+  const e = { date: date, total: snap.total, knowledge: roundKnowledge(snap.knowledge) };
+  if (snap.trashTotal > 0) { e.trashTotal = snap.trashTotal; e.trashKnowledge = roundKnowledge(snap.trashKnowledge); }
+  if (final) e.final = true;
+  return e;
 }
 
 function roundKnowledge(v) { return Math.round(v * 100) / 100; }
@@ -224,8 +236,7 @@ async function finalizeDays(today, stats, refresh) {
     const ids = await ensureQuestionIds();
     if (!ids.ok) return;
     queueSnapshots(need.map(function (d) {
-      const snap = computeSnapshot(ids.byPath, stats, dayEndMs(d));
-      return { date: d, total: snap.total, knowledge: roundKnowledge(snap.knowledge), final: true };
+      return snapshotEntry(d, computeSnapshot(ids.byPath, stats, dayEndMs(d)), true);
     }));
   }
   snapshotCheckedDay = today;
@@ -245,19 +256,19 @@ async function recordSnapshot(force) {
     const now = new Date();
     const ids = await ensureQuestionIds();
     if (!ids.ok) return;
-    const snap = computeSnapshot(ids.byPath, stats, now.getTime());
-    const date = localDateKey(now);
-    const knowledge = roundKnowledge(snap.knowledge);
+    const entry = snapshotEntry(localDateKey(now), computeSnapshot(ids.byPath, stats, now.getTime()), false);
+    const date = entry.date;
 
     const last = readLastSnapshot();
     const sameDay = last && last.date === date;
-    const unchanged = sameDay && last.total === snap.total && Math.abs(last.knowledge - knowledge) < 0.05;
+    const unchanged = sameDay && last.total === entry.total && Math.abs(last.knowledge - entry.knowledge) < 0.05 &&
+      (last.trashTotal || 0) === (entry.trashTotal || 0) && Math.abs((last.trashKnowledge || 0) - (entry.trashKnowledge || 0)) < 0.05;
     if (!unchanged) {
-      queueSnapshots([{ date: date, total: snap.total, knowledge: knowledge }]);
+      queueSnapshots([entry]);
       // at は、最後に送った（送ろうとした）時刻
       const soon = !force && sameDay && now.getTime() - last.at < SNAPSHOT_MIN_INTERVAL_MS;
       try {
-        localStorage.setItem(STORAGE_KEY_SNAPSHOT_LAST, JSON.stringify({ date: date, total: snap.total, knowledge: knowledge, at: soon ? last.at : now.getTime() }));
+        localStorage.setItem(STORAGE_KEY_SNAPSHOT_LAST, JSON.stringify(Object.assign({}, entry, { at: soon ? last.at : now.getTime() })));
       } catch (err) {}
       if (soon) return;   // 控えてあるので、次の機会に送る
     }
@@ -299,6 +310,7 @@ const TREND_TEXT = '#64748b';
 
 let trendEntries = [];      // サーバーから読んだ日ごとの記録（古い順）
 let trendRangeDays = 90;    // 表示する期間（日）。0 なら全期間
+let trendWithTrash = false; // ごみ箱の中身も含めて表示するか（開いたときは、含めない）
 let trendChanges = [];      // 記憶モデルの数値を変えた日 [{ date, from, to }]（古い順）
 
 const TREND_MODEL_NAMES = [['ease', '伸び'], ['lapseKeep', '残す割合'], ['retryBoost', '解き直しの伸び'], ['retryPenalty', '解き直しの失敗'], ['firstInterval', '初回の寿命']];
@@ -334,9 +346,12 @@ function niceCeil(v) {
 }
 
 function visibleTrendEntries() {
-  if (trendRangeDays === 0) return trendEntries;
   const from = Date.now() - trendRangeDays * 86400000;
-  return trendEntries.filter(function (e) { return trendDateMs(e.date) >= from; });
+  const list = trendRangeDays === 0 ? trendEntries : trendEntries.filter(function (e) { return trendDateMs(e.date) >= from; });
+  if (!trendWithTrash) return list;
+  return list.map(function (e) {
+    return { date: e.date, total: e.total + (e.trashTotal || 0), knowledge: e.knowledge + (e.trashKnowledge || 0) };
+  });
 }
 
 function svgNode(name, attrs) {
@@ -511,6 +526,7 @@ function renderTrendRangeButtons() {
 
 function drawTrend() {
   renderTrendRangeButtons();
+  trendTrash.checked = trendWithTrash;
   const entries = visibleTrendEntries();
   trendTiles.innerHTML = '';
   trendChartKnowledge.innerHTML = '';
@@ -576,6 +592,7 @@ async function renderTrendView() {
   }
 }
 
+trendTrash.addEventListener('change', function () { trendWithTrash = trendTrash.checked; drawTrend(); });
 window.addEventListener('resize', function () { if (currentPhase === 'trend' && trendEntries.length > 0) drawTrend(); });
-btnShowTrend.addEventListener('click', function () { switchPhase('trend'); });
+btnShowTrend.addEventListener('click', function () { trendWithTrash = false; switchPhase('trend'); });
 btnTrendBack.addEventListener('click', function () { switchPhase('import'); });
