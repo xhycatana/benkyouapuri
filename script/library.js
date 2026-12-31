@@ -318,37 +318,74 @@ function collectSets(node) {
   return out;
 }
 
-// フォルダの選択欄。中の問題集がすべて「そのまま」で選ばれていれば on、一部なら partial、1つもなければ off
+// フォルダの中の選び方: 'off'（未選択）/ 'normal'（そのまま）/ 'swap'（逆向き）/ 'both'（両方）/ 'partial'（まちまち）
+// 逆向きを許可していない問題集は、'swap' では選ばず（出題しない）、'normal' と 'both' では「そのまま」で選ぶ
+function folderSelectionState(sets) {
+  const selected = sets.filter(function (s) { return isSelected(s.path); }).length;
+  if (selected === 0) return 'off';
+  const swappable = sets.filter(function (s) { return s.allowSwap; });
+  if (swappable.length === 0) return selected === sets.length ? 'normal' : 'partial';
+  const first = selectionState(swappable[0].path);
+  if (!swappable.every(function (s) { return selectionState(s.path) === first; })) return 'partial';
+  if (first === 'swap') return selected === swappable.length ? 'swap' : 'partial';   // ほかの問題集が選ばれていれば、まちまち
+  return selected === sets.length ? first : 'partial';
+}
+
+// 中の問題集を、まとめて選ぶ
+function setFolderSelection(sets, state) {
+  sets.forEach(function (s) {
+    const other = (state === 'off' || state === 'swap') ? 'off' : 'normal';   // 逆向きを許可していない問題集
+    setSelectionState(s.path, s.allowSwap ? state : other);
+  });
+}
+
+// フォルダの選択欄。問題集の選択欄と同じで、逆向きを許可した問題集が中にあれば、
+// 押すたびに 未選択 → そのまま → 逆向き → 両方 → 未選択。無ければ 未選択 ↔ 選択
 function makeFolderCheckbox(folder, isRoot) {
   const sets = collectSets(folder);
-  const selectedCount = sets.filter(function (s) { return isSelected(s.path); }).length;
-  const state = selectedCount === 0 ? 'off' : (selectedCount === sets.length ? 'on' : 'partial');
+  const state = folderSelectionState(sets);
+  const swappable = sets.some(function (s) { return s.allowSwap; });
+  const full = state !== 'off' && state !== 'partial';
 
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'relative flex items-center justify-center w-5 h-5 border-2 border-black cursor-pointer shrink-0 focus:outline-none ' +
-    (state === 'on' ? 'bg-black text-white' : 'bg-white text-black');
-  if (isRoot) btn.title = state === 'on' ? 'すべての問題集の選択を外す' : 'すべての問題集を選ぶ';
-  else btn.title = state === 'on' ? 'このフォルダの問題集の選択を外す' : 'このフォルダの問題集をすべて選ぶ';
+    (full ? 'bg-black text-white' : 'bg-white text-black');
+  const what = isRoot ? 'すべての問題集' : 'このフォルダの問題集';
+  btn.title = state === 'off' ? what + 'を選ぶ'
+    : state === 'partial' ? what + 'を、まとめて選ぶ'
+    : swappable ? what + ': ' + SELECT_TITLES[state] : what + 'の選択を外す';
 
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '3.5');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('class', 'w-3 h-3' + (state === 'off' ? ' hidden' : ''));
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', state === 'partial' ? 'M6 12h12' : 'M5 13l4 4L19 7');   // 一部だけなら横線
-  svg.appendChild(path);
-  btn.appendChild(svg);
+  if (state !== 'off') {
+    const arrows = swappable && state !== 'partial';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', arrows ? '3' : '3.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('class', arrows ? 'w-3.5 h-3.5' : 'w-3 h-3');
+    const icon = state === 'partial' ? ['M6 12h12'] : arrows ? SELECT_ICONS[state] : SELECT_ICONS.check;   // 一部だけなら横線
+    icon.forEach(function (d) {
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    });
+    btn.appendChild(svg);
+  }
 
   if (sets.length === 0) btn.classList.add('opacity-30', 'pointer-events-none');   // 中身が無い（空のごみ箱など）
   btn.addEventListener('click', function () {
-    const turnOn = state !== 'on';
-    // 選ぶときは、まだ選んでいない問題集を「そのまま」で選ぶ（すでに選んでいる向きは、そのまま残す）。外すときは、逆向きも含めて、すべて外す
-    sets.forEach(function (s) { if (!turnOn || !isSelected(s.path)) setSelected(s.path, turnOn); });
+    if (state === 'partial') {
+      // まだ選んでいない問題集を「そのまま」で選ぶ（選んでいる向きは残す）。全部選んであって向きがまちまちなら、「そのまま」にそろえる
+      const rest = sets.filter(function (s) { return !isSelected(s.path); });
+      if (rest.length > 0) rest.forEach(function (s) { setSelected(s.path, true); });
+      else setFolderSelection(sets, 'normal');
+    } else {
+      const order = swappable ? ['off', 'normal', 'swap', 'both'] : ['off', 'normal'];
+      setFolderSelection(sets, order[(order.indexOf(state) + 1) % order.length]);
+    }
     renderLibrary();
   });
   return btn;
@@ -582,6 +619,34 @@ function makeSwappedQuestion(q, setPath) {
   };
 }
 
+// 同じ問題は、1回だけ出す。同じ問題 ＝ ID が同じ、または、問題文と答えが同じ（前後の空白と改行コードの違いは除く）。
+// ID が違う重複（まだ「まとめる」をしていないもの、1冊の中の重複）は、成績がいちばん新しいものを残し、
+// ほかの ID を sameIds に控える。解いた成績は、その ID にも写す（progress.js の recordProgress）
+function uniqueQuestions(list) {
+  const clean = function (s) { return String(s || '').replace(/\r\n?/g, '\n').trim(); };
+  const groups = [];
+  const byId = new Map(), byText = new Map();
+  list.forEach(function (q) {
+    const text = clean(q.question) + '\u0001' + clean(q.answer);
+    let g = byId.get(q.id) || byText.get(text);
+    if (!g) { g = []; groups.push(g); }
+    g.push(q);
+    byId.set(q.id, g);
+    byText.set(text, g);
+  });
+  const answeredAt = function (q) {
+    const st = progressStats[q.id];
+    return st && st.last_answered_at ? Date.parse(st.last_answered_at) : -1;
+  };
+  return groups.map(function (g) {
+    let kept = g[0];
+    g.forEach(function (q) { if (answeredAt(q) > answeredAt(kept)) kept = q; });
+    const others = Array.from(new Set(g.map(function (q) { return q.id; }))).filter(function (id) { return id !== kept.id; });
+    if (others.length > 0) kept.sameIds = others;
+    return kept;
+  });
+}
+
 // --- 選択した問題集で開始 ---
 async function startFromSelection() {
   const paths = Object.keys(selection).filter(isSelected);
@@ -608,14 +673,7 @@ async function startFromSelection() {
       if (sel.swap) merged = merged.concat(set.questions.map(function (q) { return makeSwappedQuestion(q, p); }));
     }
     if (merged.length === 0) throw new Error('選んだ問題集に問題が入っていません。');
-    // 同じ問題（ID が同じ）が、選んだ問題集の2冊以上に入っているときは、1回だけ出す（成績を共有しているため）
-    const seenIds = {};
-    merged = merged.filter(function (q) {
-      if (seenIds[q.id]) return false;
-      seenIds[q.id] = true;
-      return true;
-    });
-    startLearning(merged);
+    startLearning(uniqueQuestions(merged));
   } catch (err) {
     if (!err.unauthorized) alert(err.message);
   } finally {

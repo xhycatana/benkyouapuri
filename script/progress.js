@@ -67,6 +67,8 @@ function recordProgress(question) {
     lifespan: question.lifespan || 1.0,
     last_answered_at: question.last_answered_at || new Date().toISOString()
   };
+  // ID の違う同じ問題（uniqueQuestions でまとめたもの）にも、同じ成績を写す
+  (question.sameIds || []).forEach(function (id) { progressStats[id] = Object.assign({}, progressStats[question.id]); });
   progressDirty = true;
   writeLocalProgress();
 

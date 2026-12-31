@@ -204,6 +204,7 @@ function startLearning(problemData) {
       setPath: item.setPath || null,
       swapOf: item.swapOf || null,        // 逆向きの問題のとき、元の問題の id
       origin: item.origin || null,        // 逆向きの問題のとき、元の問題の中身（問題文・答え・解説）
+      sameIds: item.sameIds || null,      // 同じ問題の、ほかの ID（成績を写す）
       question: item.question,
       answer: item.answer,
       commentary: item.commentary || '',

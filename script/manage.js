@@ -162,6 +162,7 @@ function renderManageNode(node, container, depth, root, lastFlags) {
     dl.title = 'この問題集を、ファイルに書き出す';
     dl.innerHTML = '<svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14"/></svg>';
     dl.addEventListener('click', function () { downloadSet(s, dl); });
+    prepareExport(s, dl);
 
     row.appendChild(name);
     row.appendChild(count);
@@ -237,10 +238,29 @@ async function renameSet(set, input) {
 
 // --- 問題集のダウンロード（管理ページの、問題集の行の矢印） ---
 // 取り込みと同じ、見出し付きの JSON にする（そのまま「ファイルから読み込む」で戻せる）。成績は入らない。
-// iPad では共有の画面（「ファイルに保存」）を使う。ホーム画面に置いたアプリでは、
-// ふつうのダウンロードだと、画面が切り替わって戻りにくいことがあるため。
+// iPad では共有の画面（「ファイルに保存」）を使う。ホーム画面に置いたアプリでは、ふつうのダウンロードだと
+// 画面が切り替わって戻れなくなることがあるため。共有の画面は、押した直後にしか開けないので、
+// iPad では中身を先に読み込んでおき、読み込めるまでボタンを薄くする。パソコンは、押してから読んで、そのままダウンロードする。
+const exportTexts = new Map();   // 場所|更新日時 → { text: 書き出す中身（読み込み中は null）, done }
+const exportWaiting = [];
+let exportActive = 0;            // 同時に読むのは4冊まで
+
+function exportKey(set) { return set.path + '|' + (set.updated_at || ''); }
+
+function usesShareSheet() { return navigator.maxTouchPoints > 1 && !!navigator.share && !!navigator.canShare; }
+
 function downloadFileName(title) {
   return (String(title).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() || '問題集') + '.json';
+}
+
+async function fetchExportText(set) {
+  const data = await api('/api/questions?path=' + encodeURIComponent(set.path));
+  // 先頭に BOM（UTF-8 の目印）を付ける。無いと、表示するアプリによっては文字化けする。読み込むときは、自動で取り除かれる
+  return '\uFEFF' + questionsToJSONText(data.questions || []);
+}
+
+function makeExportFile(set, text) {
+  return new File([text], downloadFileName(set.title || set.path.split('/').pop()), { type: 'application/json' });
 }
 
 function saveByLink(file) {
@@ -254,51 +274,59 @@ function saveByLink(file) {
   setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
 }
 
-async function handOverFile(file) {
-  const touch = navigator.maxTouchPoints > 1;
-  if (!touch || !navigator.canShare || !navigator.canShare({ files: [file] })) {
-    saveByLink(file);
-    setMessage(manageMessage, file.name + ' を書き出しました。', 'ok');
-    return;
-  }
-  try {
-    await navigator.share({ files: [file] });
-    setMessage(manageMessage, '');
-  } catch (err) {
-    setMessage(manageMessage, '');
-    if (err.name === 'AbortError') return;   // 共有の画面を閉じただけ
-    // 読み込みに時間がかかると「押した直後」と見なされず、共有の画面を開けない。もう一度押してもらう
-    const again = makeEl('button', 'px-3 py-2 border border-black text-xs font-bold bg-white focus:outline-none', file.name + ' を保存');
-    again.addEventListener('click', function () {
-      navigator.share({ files: [file] }).then(function () {
-        setMessage(manageMessage, '');
-      }).catch(function (e) {
-        if (e.name !== 'AbortError') { setMessage(manageMessage, ''); saveByLink(file); }
-      });
-    });
-    manageMessage.appendChild(again);
-    again.scrollIntoView({ block: 'nearest' });
+function runExportQueue() {
+  while (exportActive < 4 && exportWaiting.length > 0) {
+    exportActive++;
+    exportWaiting.shift()().finally(function () { exportActive--; runExportQueue(); });
   }
 }
 
-async function downloadSet(set, button) {
-  button.disabled = true;
-  setMessage(manageMessage, '読み込み中…');
-  try {
-    // 名前の変更などが送信中なら、その後に読む
-    const data = await enqueueManage(function () { return api('/api/questions?path=' + encodeURIComponent(set.path)); });
-    const title = set.title || set.path.split('/').pop();
-    // 先頭に BOM（UTF-8 の目印）を付ける。無いと、表示するアプリによっては文字化けする。読み込むときは、自動で取り除かれる
-    const file = new File(['\uFEFF' + questionsToJSONText(data.questions || [])], downloadFileName(title), { type: 'application/json' });
-    await handOverFile(file);
-  } catch (err) {
-    if (!err.unauthorized) setMessage(manageMessage, '書き出せませんでした: ' + err.message, 'error');
-  } finally {
-    button.disabled = false;
+// iPad: 中身を先に読み込む。読めるまで、ボタンを薄くする。パソコンでは何もしない
+function prepareExport(set, button) {
+  if (!usesShareSheet()) return;
+  const key = exportKey(set);
+  let entry = exportTexts.get(key);
+  if (!entry) {
+    const made = entry = { text: null };
+    made.done = new Promise(function (resolve) {
+      exportWaiting.push(function () {
+        return fetchExportText(set).then(function (text) { made.text = text; }, function (err) {
+          exportTexts.delete(key);   // 読めなかったときは、押したときに読み直す
+          if (!err.unauthorized) setMessage(manageMessage, '読み込めませんでした: ' + err.message, 'error');
+        }).finally(resolve);
+      });
+    });
+    exportTexts.set(key, made);
+    runExportQueue();
   }
+  if (entry.text !== null) return;
+  button.disabled = true;
+  entry.done.then(function () { button.disabled = false; });
+}
+
+function downloadSet(set, button) {
+  if (usesShareSheet()) {
+    const entry = exportTexts.get(exportKey(set));
+    if (!entry || entry.text === null) { prepareExport(set, button); return; }   // 読めなかった場合。読み直してから、もう一度
+    const file = makeExportFile(set, entry.text);
+    if (!navigator.canShare({ files: [file] })) { saveByLink(file); return; }
+    navigator.share({ files: [file] }).catch(function (err) {
+      if (err.name !== 'AbortError') saveByLink(file);   // AbortError は、共有の画面を閉じただけ
+    });
+    return;
+  }
+  button.disabled = true;
+  fetchExportText(set).then(function (text) {
+    const file = makeExportFile(set, text);
+    saveByLink(file);
+    setMessage(manageMessage, file.name + ' を書き出しました。', 'ok');
+  }).catch(function (err) {
+    if (!err.unauthorized) setMessage(manageMessage, '書き出せませんでした: ' + err.message, 'error');
+  }).finally(function () { button.disabled = false; });
 }
 
 btnOpenManage.addEventListener('click', function () {
+  exportTexts.clear();   // 開くたびに、書き出す中身を読み直す
   setMessage(manageMessage, '');
   renderManage();
   switchPhase('manage');
@@ -328,6 +356,7 @@ function markEditDirty() {
 }
 
 async function openEditor(set) {
+  exportTexts.delete(exportKey(set));   // 直すかもしれないので、書き出す中身は読み直す
   await saveOrderNow();
   editState = null;
   editDirty = false;
@@ -802,6 +831,7 @@ function applyQuestionEditToSession(oldId, newId, newQuestion, newAnswer, newCom
     } else {
       return;
     }
+    o.sameIds = null;   // 中身を直したら、ほかの ID の問題とは、同じではなくなる
     if (newId !== oldId) { o.id = (/:swap$/.test(o.id)) ? newId + ':swap' : newId; if (o.swapOf) o.swapOf = newId; }
   });
   if (newId !== oldId) {
