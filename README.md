@@ -1103,7 +1103,7 @@ py tools/check.py
 **全部を同じ値に揃えてください。**揃っているかは次で確認できます。
 
 ```bash
-grep -o '7\.36\.0' index.html | wc -l
+grep -o '7\.37\.0' index.html | wc -l
 ```
 
 `20` 以外が出たら、揃っていません。

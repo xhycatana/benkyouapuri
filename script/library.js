@@ -378,7 +378,7 @@ function renderRootRow(root, container) {
   line.style.top = 'calc(50% + 10px)';
   line.style.bottom = '0';
   line.style.width = '1px';
-  row.appendChild(line);
+  if (root.order.length > 0) row.appendChild(line);   // 下に何も無いとき（全部がごみ箱の中）は、引かない
 
   container.appendChild(row);
 }
