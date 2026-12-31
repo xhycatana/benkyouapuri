@@ -22,6 +22,7 @@
 //   POST /api/questions {kind:'move'}           -> 問題集・フォルダを別の場所へ移す（フォルダ名の変更も同じ）。1回のコミットにまとめる。keepOrder で並びを保つ
 //   POST /api/questions {kind:'shortcuts'}      -> 選択のショートカット一覧を保存する（まるごと置き換え）
 //   POST /api/questions {kind:'order'}          -> 一覧の並び順を保存する
+//   POST /api/questions {kind:'import'}         -> フォルダから読んだ問題集を、まとめて追加する（1回のコミット）
 //   POST /api/questions {kind:'model'}          -> 記憶モデルの数値を保存する（後に変えたほうが勝つ）。変えた日も記録する
 //   POST /api/questions {kind:'meta'}           -> 問題集の名前・逆向き許可だけを変える
 //   POST /api/questions {kind:'progress-reset'} -> 指定した問題の成績を消す
@@ -536,7 +537,7 @@ async function assignQuestionIds(path, oldText, incoming, opts) {
 
   const contentToId = new Map();   // 問題 → ID（一覧の順で、最初に見つかったもの。この場所の、いまの中身も含む）
   const idsElsewhere = new Set();  // この問題集以外にある ID
-  (await readAllSets()).forEach(function (s) {
+  ((opts && opts.allSets) || await readAllSets()).forEach(function (s) {
     s.set.questions.forEach(function (q) {
       if (!q || !q.id) return;
       const k = contentKey(q);
@@ -576,6 +577,80 @@ async function assignQuestionIds(path, oldText, incoming, opts) {
     used.add(q.id);
   });
   return result;
+}
+
+// --- フォルダから、まとめて追加する ---
+const IMPORT_MAX_SETS = 100;
+
+// 届いた問題集の一覧を確かめて整える。正しくないものが1つでもあれば null
+function sanitizeImportSets(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > IMPORT_MAX_SETS) return null;
+  const seen = new Set();
+  const out = [];
+  for (const s of list) {
+    const path = cleanPath(s && s.path);
+    if (!path || seen.has(path)) return null;
+    seen.add(path);
+    const questions = (Array.isArray(s.questions) ? s.questions : []).map(function (q) {
+      return {
+        id: '',
+        question: String((q && q.question) || '').trim(),
+        answer: String((q && q.answer) || '').trim(),
+        commentary: String((q && q.commentary) || '').trim()
+      };
+    }).filter(function (q) { return q.question && q.answer; });
+    if (questions.length === 0) return null;
+    out.push({ path: path, title: String(s.title || path.split('/').pop()).trim(), allowSwap: !!s.allowSwap, questions: questions });
+  }
+  return out;
+}
+
+// まとめて追加する。全部の問題集と一覧を、1回のコミットで書く（途中で失敗したら、何も変わらない）。
+// 同じ場所に問題集があるとき、overwrite でなければ、何も書かずに、その場所の一覧を返す。
+async function importSets(incoming, overwrite) {
+  return commitInOne('まとめて追加（' + incoming.length + '冊）', async function (snap) {
+    let index = { updated_at: null, sets: [] };
+    if (snap.files[INDEX_FILE]) {
+      try { const j = JSON.parse(await snap.readText(snap.files[INDEX_FILE].sha)); if (Array.isArray(j.sets)) index = j; } catch (err) {}
+    }
+    const exists = incoming.filter(function (s) { return snap.files[SETS_DIR + '/' + s.path + '.json']; }).map(function (s) { return s.path; });
+    if (exists.length > 0 && !overwrite) {
+      return { fail: { status: 409, error: '同じ場所に問題集があります。', exists: exists } };
+    }
+
+    // いまある問題集を読む（同じ問題の ID をそろえるため）
+    const all = [];
+    for (let i = 0; i < index.sets.length; i += 8) {
+      const part = await Promise.all(index.sets.slice(i, i + 8).map(async function (s) {
+        const node = snap.files[SETS_DIR + '/' + s.path + '.json'];
+        if (!node) return null;
+        try { const j = JSON.parse(await snap.readText(node.sha)); return Array.isArray(j.questions) ? { path: s.path, set: j } : null; } catch (err) { return null; }
+      }));
+      part.forEach(function (x) { if (x) all.push(x); });
+    }
+
+    const now = new Date().toISOString();
+    const changes = [];
+    let shared = 0, count = 0;
+    for (const s of incoming) {
+      const at = all.findIndex(function (x) { return x.path === s.path; });
+      const oldText = at >= 0 ? JSON.stringify(all[at].set) : null;
+      const questions = s.questions.map(function (q) { return Object.assign({}, q); });   // やり直しに備えて、元は書き換えない
+      const ids = await assignQuestionIds(s.path, oldText, questions, { allSets: all });
+      shared += ids.shared;
+      count += questions.length;
+      const set = { title: s.title, path: s.path, allowSwap: s.allowSwap, updated_at: now, questions: questions };
+      // 同じ追加の中で、あとの問題集が、この問題集の ID を使えるようにする
+      if (at >= 0) all[at] = { path: s.path, set: set }; else all.push({ path: s.path, set: set });
+      changes.push({ path: SETS_DIR + '/' + s.path + '.json', text: JSON.stringify(set, null, 2) });
+      const entry = { path: s.path, title: s.title, allowSwap: s.allowSwap, count: questions.length, updated_at: now };
+      const i = index.sets.findIndex(function (x) { return x.path === s.path; });
+      if (i >= 0) index.sets[i] = entry; else index.sets.push(entry);
+    }
+    index.updated_at = now;
+    changes.push({ path: INDEX_FILE, text: JSON.stringify(index, null, 2) });
+    return { changes: changes, result: { sets: incoming.length, count: count, shared: shared } };
+  });
 }
 
 // 共有している問題の「すべて直す」: この問題集と、同じ問題（同じ ID）が入っているほかの問題集のファイルと一覧を、1回のコミットで書く。
@@ -1279,6 +1354,22 @@ module.exports = async (req, res) => {
         const r = await moveSets(from, to, { keepOrder: body.keepOrder === true });
         if (r.status === 200) res.status(200).json({ moved: r.moved, from: from, to: to, plan: r.plan });
         else res.status(r.status).json({ error: r.error, moved: 0 });
+        return;
+      }
+
+      // フォルダから読んだ問題集を、まとめて追加する
+      if (body.kind === 'import') {
+        const incoming = sanitizeImportSets(body.sets);
+        if (!incoming) {
+          res.status(400).json({ error: '追加する問題集の内容が正しくありません（1回に ' + IMPORT_MAX_SETS + ' 冊まで）。' });
+          return;
+        }
+        const out = await importSets(incoming, body.overwrite === true);
+        if (out.fail) {
+          res.status(out.fail.status).json({ error: out.fail.error, exists: out.fail.exists });
+          return;
+        }
+        res.status(200).json(Object.assign({ saved: true }, out.result));
         return;
       }
 

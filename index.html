@@ -15,8 +15,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+JP:wght@400;500;700&amp;display=swap">
   <!-- Tailwind は、事前に作った CSS（tailwind.css）を読む。作り直し方は README の「Tailwind の CSS を作り直す」。style.css より後に置く（以前の Play CDN も、style.css の後に効いていた） -->
-  <link rel="stylesheet" href="style.css?v=7.23.0">
-  <link rel="stylesheet" href="tailwind.css?v=7.23.0">
+  <link rel="stylesheet" href="style.css?v=7.31.0">
+  <link rel="stylesheet" href="tailwind.css?v=7.31.0">
 </head>
 <body id="app-body" class="h-screen w-screen relative p-4 md:p-6 flex overflow-hidden bg-white select-none">
 
@@ -204,7 +204,7 @@
                 詳細設定
               </button>
               <span>・</span>
-              <span class="cursor-default select-none font-mono">v7.23.0</span>
+              <span class="cursor-default select-none font-mono">v7.31.0</span>
             </div>
           </div>
         </section>
@@ -221,10 +221,18 @@
           </div>
 
           <div class="bg-white border border-black p-4 space-y-3 text-xs">
+            <div>
+              <span class="font-bold text-slate-700">入れるフォルダ</span>
+              <div class="mt-1 flex space-x-2">
+                <select id="upload-folder-select" class="flex-1 min-w-0 p-2 border border-black bg-white focus:outline-none"></select>
+                <button id="btn-upload-new-folder" class="shrink-0 px-2 border border-black text-[10px] font-bold hover:bg-slate-50 focus:outline-none">新しいフォルダ</button>
+              </div>
+              <input id="upload-new-folder" type="text" placeholder="この中に作るフォルダの名前" class="hidden mt-2 w-full p-2 border border-black focus:outline-none">
+            </div>
+
             <label class="block">
-              <span class="font-bold text-slate-700">保存先</span>
-              <input id="upload-path" type="text" placeholder="世界史/近代/フランス革命" class="mt-1 w-full p-2 border border-black focus:outline-none">
-              <span class="text-[10px] text-slate-400">スラッシュで区切ると階層になります</span>
+              <span id="upload-name-label" class="font-bold text-slate-700">問題集の名前</span>
+              <input id="upload-name" type="text" placeholder="フランス革命" class="mt-1 w-full p-2 border border-black focus:outline-none">
               <div id="upload-path-preview" class="mt-1 text-[11px] text-slate-600 font-bold"></div>
             </label>
 
@@ -239,13 +247,24 @@
               </label>
             </div>
 
-            <div class="flex items-center justify-between">
-              <span class="font-bold text-slate-700">問題（CSV または JSON）</span>
-              <button id="btn-upload-file" class="px-2 py-1 border border-black text-[10px] font-bold hover:bg-slate-50 focus:outline-none">
-                ファイルから読み込む
-              </button>
-              <input type="file" id="upload-file" accept=".csv,.txt,.json,text/csv,text/plain,application/json" class="hidden">
+            <div class="space-y-2">
+              <span class="block font-bold text-slate-700">問題（CSV または JSON）</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btn-upload-paste" class="px-2 py-1 border border-black text-[10px] font-bold hover:bg-slate-50 focus:outline-none">
+                  貼り付けて入力
+                </button>
+                <button id="btn-upload-folder" class="px-2 py-1 border border-black text-[10px] font-bold hover:bg-slate-50 focus:outline-none">
+                  フォルダから抽出して読み込む
+                </button>
+                <button id="btn-upload-file" class="px-2 py-1 border border-black text-[10px] font-bold hover:bg-slate-50 focus:outline-none">
+                  ファイルから読み込む
+                </button>
+              </div>
+              <input type="file" id="upload-folder" webkitdirectory multiple class="hidden">
+              <input type="file" id="upload-file" multiple accept=".csv,.txt,.json,text/csv,text/plain,application/json" class="hidden">
             </div>
+            <div id="upload-empty" class="border-2 border-dashed border-slate-300 py-6 text-center text-slate-400">まだ何も読み込まれていません</div>
+            <div id="upload-text-area" class="hidden space-y-3">
             <label class="block">
               <textarea id="upload-csv" rows="8" class="mt-1 w-full p-2 border border-black font-mono text-[11px] focus:outline-none" placeholder="ルイ16世,フランス革命期の国王,1793年に処刑された"></textarea>
               <span class="text-[10px] text-slate-400">
@@ -259,6 +278,11 @@
               <button id="btn-upload-sample" class="text-[10px] text-slate-400 hover:text-black underline focus:outline-none">
                 サンプルを入れる
               </button>
+            </div>
+            </div>
+            <div id="upload-folder-box" class="hidden space-y-1">
+              <div id="upload-folder-list" class="border border-slate-200 px-2 text-xs"></div>
+              <button id="btn-upload-folder-cancel" class="text-[10px] text-slate-400 hover:text-black underline focus:outline-none">まとめて追加をやめる</button>
             </div>
           </div>
 
@@ -659,7 +683,7 @@
 
           <div class="bg-white border border-black p-4 space-y-3 text-xs text-slate-700 leading-relaxed">
             <h3 class="text-sm font-bold text-slate-900 border-b border-black pb-2 mb-2">3. 問題集の追加（CSV / JSON）</h3>
-            <p>ホーム画面の<strong>「問題集を追加」</strong>から、保存先（スラッシュで階層になります）・問題を入力します。問題は貼り付けるか、ファイルから読み込めます。ホーム画面に直接ファイルをドロップしても、この画面が開きます（1つずつ）。</p>
+            <p>ホーム画面の<strong>「問題集を追加」</strong>から追加します。<strong>入れるフォルダ</strong>を選んで、名前と問題を入れます。問題は<strong>「貼り付けて入力」</strong>か<strong>「ファイルから読み込む」</strong>で入れます（ファイル名が名前になります）。<strong>「フォルダから抽出して読み込む」</strong>なら、フォルダの CSV を<strong>まとめて追加</strong>でき、保存する前に中身を直せます。ホーム画面に直接ファイルをドロップしても、この画面が開きます（1つずつ）。</p>
 
             <div class="pt-1">
               <p class="font-bold text-slate-800">CSV の場合</p>
@@ -929,22 +953,22 @@
     </div>
   </div>
 
-  <script src="script/state.js?v=7.23.0"></script>
-  <script src="script/dom.js?v=7.23.0"></script>
-  <script src="script/util.js?v=7.23.0"></script>
-  <script src="script/diag.js?v=7.23.0"></script>
-  <script src="script/memory.js?v=7.23.0"></script>
-  <script src="script/api.js?v=7.23.0"></script>
-  <script src="script/progress.js?v=7.23.0"></script>
-  <script src="script/studytime.js?v=7.23.0"></script>
-  <script src="script/canvas.js?v=7.23.0"></script>
-  <script src="script/quiz.js?v=7.23.0"></script>
-  <script src="script/library.js?v=7.23.0"></script>
-  <script src="script/shortcuts.js?v=7.23.0"></script>
-  <script src="script/upload.js?v=7.23.0"></script>
-  <script src="script/manage.js?v=7.23.0"></script>
-  <script src="script/trend.js?v=7.23.0"></script>
-  <script src="script/tune.js?v=7.23.0"></script>
-  <script src="script/app.js?v=7.23.0"></script>
+  <script src="script/state.js?v=7.31.0"></script>
+  <script src="script/dom.js?v=7.31.0"></script>
+  <script src="script/util.js?v=7.31.0"></script>
+  <script src="script/diag.js?v=7.31.0"></script>
+  <script src="script/memory.js?v=7.31.0"></script>
+  <script src="script/api.js?v=7.31.0"></script>
+  <script src="script/progress.js?v=7.31.0"></script>
+  <script src="script/studytime.js?v=7.31.0"></script>
+  <script src="script/canvas.js?v=7.31.0"></script>
+  <script src="script/quiz.js?v=7.31.0"></script>
+  <script src="script/library.js?v=7.31.0"></script>
+  <script src="script/shortcuts.js?v=7.31.0"></script>
+  <script src="script/upload.js?v=7.31.0"></script>
+  <script src="script/manage.js?v=7.31.0"></script>
+  <script src="script/trend.js?v=7.31.0"></script>
+  <script src="script/tune.js?v=7.31.0"></script>
+  <script src="script/app.js?v=7.31.0"></script>
 </body>
 </html>

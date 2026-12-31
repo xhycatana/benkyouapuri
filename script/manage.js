@@ -271,7 +271,8 @@ async function downloadSet(set, button) {
     // 名前の変更などが送信中なら、その後に読む
     const data = await enqueueManage(function () { return api('/api/questions?path=' + encodeURIComponent(set.path)); });
     const title = set.title || set.path.split('/').pop();
-    const file = new File([questionsToJSONText(data.questions || [])], downloadFileName(title), { type: 'application/json' });
+    // 先頭に BOM（UTF-8 の目印）を付ける。無いと、表示するアプリによっては文字化けする。読み込むときは、自動で取り除かれる
+    const file = new File(['\uFEFF' + questionsToJSONText(data.questions || [])], downloadFileName(title), { type: 'application/json' });
     await handOverFile(file);
   } catch (err) {
     if (!err.unauthorized) setMessage(manageMessage, '書き出せませんでした: ' + err.message, 'error');
