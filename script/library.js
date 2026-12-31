@@ -51,6 +51,9 @@ function renderTrashRow(trash, container) {
   toggle.title = 'ごみ箱';
   toggle.appendChild(makeTrashIcon('w-4 h-4'));
   if (hasItems) toggle.appendChild(makeEl('span', '', isClosed ? '▸' : '▾'));
+  const prediction = makeEl('span', 'set-prediction ml-2 flex items-center shrink-0');   // ごみ箱の中全部の、正答率の予測
+  prediction.dataset.folder = TRASH_FOLDER;
+  toggle.appendChild(prediction);
   toggle.addEventListener('click', function () {
     closedFolders[TRASH_FOLDER] = !isClosed;
     renderLibrary();
@@ -363,6 +366,11 @@ function renderRootRow(root, container) {
 
   row.appendChild(box);
 
+  // ごみ箱を除く全部の、正答率の予測
+  const prediction = makeEl('span', 'set-prediction flex items-center shrink-0');
+  prediction.dataset.root = '1';
+  row.appendChild(prediction);
+
   // チェックボックスの真ん中から、行の下まで縦線を引く（次の行の線へつなげる）
   const line = document.createElement('div');
   line.className = 'absolute bg-slate-400 pointer-events-none';
@@ -395,8 +403,14 @@ function renderNode(node, container, depth, lastFlags) {
     name.className = 'font-bold text-slate-700';
     name.textContent = f.name;
 
+    // フォルダの中全部の、正答率の予測（問題集の行と同じ形）
+    const prediction = document.createElement('span');
+    prediction.className = 'set-prediction ml-3 flex items-center shrink-0';
+    prediction.dataset.folder = f.key;
+
     toggle.appendChild(mark);
     toggle.appendChild(name);
+    toggle.appendChild(prediction);
     toggle.addEventListener('click', function () {
       closedFolders[f.key] = !isClosed;
       renderLibrary();
@@ -438,7 +452,7 @@ function renderNode(node, container, depth, lastFlags) {
     count.className = 'ml-2 text-xs text-slate-400';
     count.textContent = (s.count || 0) + '問';
 
-    // 正答率の予測（中身は updateSetPredictions が入れる。まだ解いていない問題集は、何も出さない）
+    // 正答率の予測（中身は updateSetPredictions が入れる）
     const prediction = document.createElement('span');
     prediction.className = 'set-prediction ml-3 flex items-center shrink-0';
     prediction.dataset.path = s.path;
@@ -478,21 +492,29 @@ function renderLibrary() {
   if (currentPhase === 'manage') renderManage();
 }
 
-// --- 問題集ごとの正答率（予測） ---
-// その問題集の問題の「いま思い出せる確率」の平均。記憶の推移の値と同じ数え方で、まだ解いていない問題は 0、
-// 逆向きを許可した問題集は、逆向きの問題も別の1問として数える。1問も解いていない問題集は null（何も出さない）。
-function setPrediction(set, ids) {
-  let sum = 0, total = 0, started = false;
-  ids.forEach(function (id) {
-    (set.allowSwap ? [id, id + ':swap'] : [id]).forEach(function (key) {
-      total++;
-      const st = progressStats[key];
-      if (!st) return;
-      started = true;
-      sum += calculateProbability({ last_answered_at: st.last_answered_at, lifespan: st.lifespan });
+// --- 問題集・フォルダごとの正答率（予測） ---
+// 中の問題の「いま思い出せる確率」の平均。記憶の推移の値と同じ数え方で、まだ解いていない問題は 0、
+// 逆向きを許可した問題集は、逆向きの問題も別の1問として数え、同じ問題が何冊かに入っていても1問として数える。
+// 中の問題の ID がまだ分からない・成績をまだ読んでいないときは null（何も出さない）。
+function predictSets(sets, cache) {
+  if (!progressReady) return null;
+  let sum = 0, total = 0;
+  const seen = {};
+  const ok = sets.every(function (set) {
+    const c = cache[set.path];
+    if (!c || !Array.isArray(c.ids)) return false;
+    c.ids.forEach(function (id) {
+      (set.allowSwap ? [id, id + ':swap'] : [id]).forEach(function (key) {
+        if (seen[key]) return;
+        seen[key] = true;
+        total++;
+        const st = progressStats[key];
+        if (st) sum += calculateProbability({ last_answered_at: st.last_answered_at, lifespan: st.lifespan });
+      });
     });
+    return true;
   });
-  return started ? { solvable: sum, total: total } : null;
+  return ok && total > 0 ? { solvable: sum, total: total } : null;
 }
 
 // 一覧の正答率の欄を、書き直す（一覧そのものは作り直さない）
@@ -501,9 +523,12 @@ function updateSetPredictions() {
   libraryTree.querySelectorAll('.set-prediction').forEach(function (box) {
     box.textContent = '';
     box.removeAttribute('title');
-    const set = libraryIndex.sets.find(function (s) { return s.path === box.dataset.path; });
-    const c = set && cache[set.path];
-    const a = c && Array.isArray(c.ids) ? setPrediction(set, c.ids) : null;
+    const folder = box.dataset.folder;
+    const sets = libraryIndex.sets.filter(function (s) {
+      if (box.dataset.root) return !isTrashPath(s.path);
+      return folder ? s.path.indexOf(folder + '/') === 0 : s.path === box.dataset.path;
+    });
+    const a = sets.length ? predictSets(sets, cache) : null;
     if (!a) return;
     const percent = Math.round(a.solvable / a.total * 100);
     const bar = makeEl('span', 'block w-12 h-1.5 bg-slate-200');
@@ -511,7 +536,7 @@ function updateSetPredictions() {
     fill.style.width = percent + '%';
     bar.appendChild(fill);
     box.appendChild(bar);
-    box.appendChild(makeEl('span', 'ml-1 text-xs text-slate-500', percent + '%'));
+    box.appendChild(makeEl('span', 'ml-1 text-xs font-normal text-slate-500', percent + '%'));
     box.title = '正答率の予測（解ける問題数 ' + fmtKnowledge(a.solvable) + ' ／ ' + a.total + '問）';
   });
 }
